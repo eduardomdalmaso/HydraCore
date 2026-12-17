@@ -23,8 +23,11 @@ type RecordingFragment struct {
 	EndTime         time.Time `json:"end_time"`
 	DurationSeconds float64   `json:"duration_seconds"`
 	FileSizeBytes   int64     `json:"file_size_bytes"`
-	StoragePath     string    `json:"storage_path"`
-	ContentType     string    `json:"content_type"` // e.g. "video/mp4", "video/iso.segment", "video/mp2t"
+	StoragePath     string              `json:"storage_path"`
+	CloudKey        string              `json:"cloud_key,omitempty"`
+	CloudBacked     bool                `json:"cloud_backed,omitempty"`
+	SubFragments    []MicroFragmentSpan `json:"sub_fragments,omitempty"`
+	ContentType     string              `json:"content_type"` // e.g. "video/mp4", "video/iso.segment", "video/mp2t"
 	Codec           string    `json:"codec"`        // "h264", "h265", "aac"
 	CreatedAt       time.Time `json:"created_at"`
 }

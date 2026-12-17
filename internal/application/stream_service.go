@@ -11,15 +11,19 @@ import (
 
 	"hydrastream/internal/adapters/secondary/logger"
 	"hydrastream/internal/adapters/secondary/memory"
+	"hydrastream/internal/adapters/secondary/storagepool"
 	"hydrastream/internal/domain"
 	"hydrastream/internal/ports"
 )
 
 // StreamService is the application service handling stream use cases.
 type StreamService struct {
-	repo         ports.StreamRepository
-	fragRepo     ports.FragmentRepository
-	ingestor     ports.StreamIngestor
+	repo            ports.StreamRepository
+	fragRepo        ports.FragmentRepository
+	archiveMgr      *storagepool.ArchiveManager
+	pairCallback    func(ctx context.Context, natsURL string) error
+	discoveryPort   int
+	ingestor        ports.StreamIngestor
 	onvif        ports.ONVIFDiscoverer
 	logCol       ports.LogCollector
 	recPublisher ports.RecordingEventPublisher
@@ -114,6 +118,10 @@ func (s *StreamService) RegisterStreamLocal(ctx context.Context, stream *domain.
 		s.RecordLog(domain.LogLevelWarn, "validation", fmt.Sprintf("Stream validation failed: %v", err), nil)
 		return err
 	}
+	if err := s.ensureUniqueRTMPSource(ctx, stream); err != nil {
+		s.RecordLog(domain.LogLevelWarn, "validation", err.Error(), nil)
+		return err
+	}
 	if stream.Status == "" {
 		stream.Status = "idle"
 	}
@@ -122,6 +130,23 @@ func (s *StreamService) RegisterStreamLocal(ctx context.Context, stream *domain.
 		return err
 	}
 	s.RecordLog(domain.LogLevelInfo, "stream", fmt.Sprintf("Stream '%s' registered in on-demand standby (Codec: %s, Ingest FPS: %.1f)", stream.StreamID, stream.Codec, stream.IngestFPS), nil)
+	return nil
+}
+
+func (s *StreamService) ensureUniqueRTMPSource(ctx context.Context, stream *domain.Stream) error {
+	src := strings.TrimSpace(stream.SourceURL)
+	if !strings.HasPrefix(strings.ToLower(src), "rtmp://") {
+		return nil
+	}
+	existing, _, err := s.repo.ListFiltered(ctx, "", "", "", 1, 1000)
+	if err != nil {
+		return nil
+	}
+	for _, st := range existing {
+		if st.StreamID != stream.StreamID && strings.EqualFold(strings.TrimSpace(st.SourceURL), src) {
+			return fmt.Errorf("duplicate RTMP source_url: already assigned to stream '%s'", st.StreamID)
+		}
+	}
 	return nil
 }
 

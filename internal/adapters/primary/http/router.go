@@ -15,6 +15,7 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	telH := NewTelemetryHandler(h.useCase)
 	onvifH := NewONVIFHandler(h.useCase)
 	diagH := NewDiagnosticsHandler(h.useCase)
+	storageH := NewStorageHandler(h.useCase)
 
 	// Helper to protect endpoints with Auth and optional RBAC middlewares
 	authEndpoint := func(pattern string, fn http.HandlerFunc, roles ...string) {
@@ -67,7 +68,18 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	authEndpoint("/api/v1/ingest/stats", h.handleIngestStats)
 	authEndpoint("/api/v1/cluster/topology", h.handleClusterTopology)
 	authEndpoint("/api/v1/cluster/metrics", h.handleClusterMetrics)
+	authEndpoint("/api/v1/cluster/discover", storageH.HandleDiscoverServers)
+	authEndpoint("/api/v1/cluster/pair", storageH.HandlePairCluster, "admin", "superadmin", "system")
 	authEndpoint("/api/v1/info", h.handleSystemInfo)
+
+	// 2b. Recording Server Archive Storage (Multi-Disk JBOD, Mirror, Parity, S3 & Cleaner)
+	authEndpoint("/api/v1/storage/candidates", storageH.HandleCandidates)
+	authEndpoint("/api/v1/storage/config", storageH.HandleConfig, "admin", "operator", "superadmin", "system")
+	authEndpoint("/api/v1/storage/disks", storageH.HandleDisks, "admin", "operator", "superadmin", "system")
+	authEndpoint("/api/v1/storage/disks/", storageH.HandleDiskByID, "admin", "superadmin", "system")
+	authEndpoint("/api/v1/storage/cleaner", storageH.HandleCleaner, "admin", "operator", "superadmin", "system")
+	authEndpoint("/api/v1/storage/cleaner/run", storageH.HandleRunCleaner, "admin", "superadmin", "system")
+	authEndpoint("/api/v1/storage/rebuild", storageH.HandleParityRebuild, "admin", "superadmin", "system")
 
 	// 3. Chaos Injection Endpoints (Admin Required)
 	authEndpoint("/api/v1/chaos/inject", h.handleChaosInject, "admin", "superadmin")

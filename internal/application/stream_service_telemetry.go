@@ -249,7 +249,12 @@ func (s *StreamService) GetClusterMetrics(ctx context.Context) (*domain.ClusterM
 		node.GPUModel = hw.GPU.Model
 		node.GPUUtilPct = hw.GPU.GPUUtilPct
 		node.VRAMUsagePct = hw.GPU.VRAMUsagePct
+		node.GPUTempC = hw.GPU.TempCelsius
 		node.SHMOccupancyPct = hw.SHM.OccupancyPct
+		node.NetRxMbps = hw.Host.NetRxMbps
+		node.NetTxMbps = hw.Host.NetTxMbps
+		node.NetLinkMbps = hw.Host.NetLinkMbps
+		node.NetUsagePct = hw.Host.NetUsagePct
 	}
 	node.LoadScore = domain.CalculateLoadScore(node)
 	return &domain.ClusterMetricsSnapshot{
@@ -326,23 +331,5 @@ func (s *StreamService) GetClusterTopology(ctx context.Context, streamID string)
 			},
 		},
 		Nodes: []domain.ClusterNode{localNode},
-	}, nil
-}
-
-func (s *StreamService) GetSystemInfo(ctx context.Context) (*domain.SystemInfo, error) {
-	uptime := s.repo.UptimeSeconds(ctx)
-	hw := gpu.DetectHardware()
-	return &domain.SystemInfo{
-		AppName:       "HydraStream Engine",
-		Version:       "1.0.0",
-		UptimeSeconds: uptime,
-		EngineMode:    hw.EngineName,
-		GPUDetected:   hw.Detected,
-		GPUModel:      hw.Model,
-		Features: map[string]bool{
-			"posix_shm":   true,
-			"cuda_ipc":    hw.Detected,
-			"triton_grpc": true,
-		},
 	}, nil
 }

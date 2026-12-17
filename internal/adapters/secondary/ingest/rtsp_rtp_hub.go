@@ -1,16 +1,37 @@
 package ingest
 
-import "sync"
+import (
+	"sync"
+	"time"
+
+	"hydrastream/internal/domain"
+)
 
 type rtpHub struct {
-	mu   sync.RWMutex
-	subs map[string]map[chan []byte]struct{}
+	mu       sync.RWMutex
+	subs     map[string]map[chan []byte]struct{}
+	trackers map[string]*RTPQualityTracker
 }
 
 func newRTPHub() *rtpHub {
 	return &rtpHub{
-		subs: make(map[string]map[chan []byte]struct{}),
+		subs:     make(map[string]map[chan []byte]struct{}),
+		trackers: make(map[string]*RTPQualityTracker),
 	}
+}
+
+// GetStreamQuality returns real-time RTP loss and jitter metrics for a stream.
+func (r *RTSPIngestor) GetStreamQuality(streamID string) domain.StreamQualityMetrics {
+	if r.hub == nil {
+		return domain.StreamQualityMetrics{}
+	}
+	r.hub.mu.RLock()
+	tr := r.hub.trackers[streamID]
+	r.hub.mu.RUnlock()
+	if tr == nil {
+		return domain.StreamQualityMetrics{}
+	}
+	return tr.Snapshot()
 }
 
 // SubscribeRTP registers a buffered non-blocking subscriber channel for a stream's raw RTP packets.
@@ -49,7 +70,21 @@ func (h *rtpHub) publish(streamID string, rtpPacket []byte) {
 		return
 	}
 	h.mu.RLock()
+	tr := h.trackers[streamID]
 	set := h.subs[streamID]
+	if tr == nil {
+		h.mu.RUnlock()
+		h.mu.Lock()
+		tr = h.trackers[streamID]
+		if tr == nil {
+			tr = &RTPQualityTracker{}
+			h.trackers[streamID] = tr
+		}
+		h.mu.Unlock()
+		h.mu.RLock()
+		set = h.subs[streamID]
+	}
+	tr.ObservePacket(rtpPacket, time.Now())
 	if len(set) == 0 {
 		h.mu.RUnlock()
 		return

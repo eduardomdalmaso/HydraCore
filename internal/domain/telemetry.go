@@ -63,6 +63,10 @@ type HostHardware struct {
 	HostTotalRAMMB  float64 `json:"host_total_ram_mb"`
 	HostUsedRAMMB   float64 `json:"host_used_ram_mb"`
 	HostRAMUsagePct float64 `json:"host_ram_usage_pct"`
+	NetRxMbps       float64 `json:"net_rx_mbps"`
+	NetTxMbps       float64 `json:"net_tx_mbps"`
+	NetLinkMbps     float64 `json:"net_link_mbps"`
+	NetUsagePct     float64 `json:"net_usage_pct"`
 }
 
 // MemoryTelemetry holds Go runtime memory allocation details.

@@ -20,9 +20,11 @@ type Consumer struct {
 type Stream struct {
 	TenantID       string     `json:"tenant_id"`
 	StreamID       string     `json:"stream_id"`
-	SourceURL      string     `json:"source_url"`
-	SubstreamURL   string     `json:"substream_url,omitempty"`
-	DecodingEngine string     `json:"decoding_engine"`
+	SourceURL         string     `json:"source_url"`
+	SubstreamURL      string     `json:"substream_url,omitempty"`
+	PinnedNodeID      string     `json:"pinned_node_id,omitempty"`
+	RetransmitRTSPURL string     `json:"retransmit_rtsp_url,omitempty"`
+	DecodingEngine    string     `json:"decoding_engine"`
 	Status         string     `json:"status"` // "online", "offline", "reconnecting"
 	Resolution     string     `json:"resolution"`
 	Codec          string     `json:"codec"`
@@ -140,6 +142,16 @@ type ChaosResult struct {
 	FramesDropped  uint64    `json:"frames_dropped"`
 	JitterDeltaMs  float64   `json:"jitter_delta_ms"`
 	Timestamp      time.Time `json:"timestamp"`
+}
+
+// StreamQualityMetrics holds real-time RTP packet loss and inter-arrival jitter metrics per stream.
+type StreamQualityMetrics struct {
+	JitterMs           float64 `json:"jitter_ms"`
+	MeasuredFPS        float64 `json:"measured_fps"`
+	FPSOscillation     float64 `json:"fps_oscillation"`
+	RTPPacketsReceived uint64  `json:"rtp_packets_received"`
+	RTPPacketsLost     uint64  `json:"rtp_packets_lost"`
+	RTPLossPct         float64 `json:"rtp_loss_pct"`
 }
 
 // Validate checks business rules for stream creation/update.

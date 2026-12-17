@@ -2,11 +2,7 @@ package http
 
 import (
 	"context"
-	"encoding/json"
-	"fmt"
 	"net"
-	"net/http"
-	"net/url"
 	"strconv"
 	"time"
 
@@ -59,50 +55,3 @@ func (h *Handler) autoScanONVIF(host, user, pass string) *domain.ONVIFDevice {
 	return nil
 }
 
-func (h *Handler) probeRTMP(w http.ResponseWriter, req StreamProbeRequest) {
-	host := req.IPAddress
-	port := req.Port
-	if host == "" && req.URL != "" {
-		if u, err := url.Parse(req.URL); err == nil {
-			host = u.Hostname()
-			if p := u.Port(); p != "" {
-				fmt.Sscanf(p, "%d", &port)
-			}
-		}
-	}
-	if host == "" {
-		host = "127.0.0.1"
-	}
-	if port <= 0 {
-		port = 1935
-	}
-
-	if err := isBlockedIPTarget(host); err != nil {
-		_ = json.NewEncoder(w).Encode(StreamProbeResponse{
-			Online: false,
-			Error:  fmt.Sprintf("Bloqueio de Segurança: %v", err),
-		})
-		return
-	}
-
-	addr := net.JoinHostPort(host, strconv.Itoa(port))
-	start := time.Now()
-	conn, err := net.DialTimeout("tcp", addr, 3*time.Second)
-	if err != nil {
-		_ = json.NewEncoder(w).Encode(StreamProbeResponse{
-			Online:    false,
-			LatencyMs: time.Since(start).Milliseconds(),
-			Error:     fmt.Sprintf("Falha ao conectar na porta RTMP %s: servidor offline", addr),
-		})
-		return
-	}
-	defer conn.Close()
-
-	_ = json.NewEncoder(w).Encode(StreamProbeResponse{
-		Online:     true,
-		LatencyMs:  time.Since(start).Milliseconds(),
-		Codec:      "H.264",
-		Resolution: "1920x1080",
-		FPS:        30,
-	})
-}

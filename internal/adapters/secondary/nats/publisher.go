@@ -7,6 +7,8 @@ import (
 	"log"
 	"time"
 
+	"hydrastream/internal/domain"
+
 	"github.com/nats-io/nats.go"
 )
 
@@ -67,6 +69,7 @@ func (p *StreamNATSPublisher) PublishCameraOffline(ctx context.Context, tenantID
 	return p.nc.Publish(subject, payload)
 }
 
+
 // PublishCameraOnline publishes an instant recovery event following CloudEvents v1.0 standard envelope.
 func (p *StreamNATSPublisher) PublishCameraOnline(ctx context.Context, tenantID, streamID string) error {
 	if tenantID == "" {
@@ -100,6 +103,7 @@ func (p *StreamNATSPublisher) PublishCameraOnline(ctx context.Context, tenantID,
 	return p.nc.Publish(subject, payload)
 }
 
+
 // PublishTelemetry publishes FPS, bitrate and codec metrics for a camera.
 func (p *StreamNATSPublisher) PublishTelemetry(ctx context.Context, tenantID, streamID string, fps float64, bitrateKbps int, codec string) error {
 	subject := fmt.Sprintf("hydra.v1.%s.cameras.%s.telemetry", tenantID, streamID)
@@ -119,6 +123,7 @@ func (p *StreamNATSPublisher) PublishTelemetry(ctx context.Context, tenantID, st
 
 	return p.nc.Publish(subject, payload)
 }
+
 
 // PublishRecordingSegment publishes recording fragment metadata to HYDRA_RECORDINGS subject.
 func (p *StreamNATSPublisher) PublishRecordingSegment(ctx context.Context, tenantID, cameraID, recordingMode, s3Key string, startTime, endTime time.Time, durationSec int, fileSizeBytes int64) error {
@@ -148,6 +153,7 @@ func (p *StreamNATSPublisher) PublishRecordingSegment(ctx context.Context, tenan
 	return p.nc.Publish(subject, payload)
 }
 
+
 // Conn returns the underlying NATS connection for shared mesh adapters.
 func (p *StreamNATSPublisher) Conn() *nats.Conn {
 	return p.nc
@@ -160,3 +166,26 @@ func (p *StreamNATSPublisher) Close() {
 	}
 }
 
+
+// PublishStreamQuality publishes real-time RTP loss, jitter, and FPS oscillation metrics to the Control Plane.
+func (p *StreamNATSPublisher) PublishStreamQuality(ctx context.Context, tenantID, streamID string, q domain.StreamQualityMetrics) error {
+	subject := fmt.Sprintf("hydra.v1.%s.cameras.%s.telemetry", tenantID, streamID)
+
+	payload, err := json.Marshal(map[string]interface{}{
+		"stream_id":            streamID,
+		"tenant_id":            tenantID,
+		"jitter_ms":            q.JitterMs,
+		"measured_fps":         q.MeasuredFPS,
+		"fps_oscillation":      q.FPSOscillation,
+		"rtp_packets_received": q.RTPPacketsReceived,
+		"rtp_packets_lost":     q.RTPPacketsLost,
+		"rtp_loss_pct":         q.RTPLossPct,
+		"timestamp":            time.Now().UnixMilli(),
+		"status":               "online",
+	})
+	if err != nil {
+		return err
+	}
+
+	return p.nc.Publish(subject, payload)
+}

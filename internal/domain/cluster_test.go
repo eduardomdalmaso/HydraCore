@@ -72,3 +72,55 @@ func TestPlanRebalanceOffloadsOverloadedMasterToIdleSlave(t *testing.T) {
 		}
 	}
 }
+
+func TestCalculateLoadScorePenalizesSaturatedNetworkAndCPUOnly(t *testing.T) {
+	healthy := CalculateLoadScore(ClusterNodeMetrics{
+		Role:        NodeRoleSlave,
+		GPUDetected: true,
+		CPUUsagePct: 30,
+		RAMUsagePct: 30,
+		NetUsagePct: 10,
+	})
+	saturatedNet := CalculateLoadScore(ClusterNodeMetrics{
+		Role:        NodeRoleSlave,
+		GPUDetected: true,
+		CPUUsagePct: 30,
+		RAMUsagePct: 30,
+		NetUsagePct: 92,
+	})
+	if saturatedNet <= healthy {
+		t.Fatalf("expected saturated network score (%.1f) > healthy (%.1f)", saturatedNet, healthy)
+	}
+
+	cpuOnlyHot := CalculateLoadScore(ClusterNodeMetrics{
+		Role:        NodeRoleSlave,
+		GPUDetected: false,
+		CPUUsagePct: 85,
+		RAMUsagePct: 30,
+	})
+	gpuSameCPU := CalculateLoadScore(ClusterNodeMetrics{
+		Role:        NodeRoleSlave,
+		GPUDetected: true,
+		CPUUsagePct: 85,
+		RAMUsagePct: 30,
+	})
+	if cpuOnlyHot <= gpuSameCPU {
+		t.Fatalf("expected CPU-only hot node (%.1f) > GPU node at same CPU (%.1f)", cpuOnlyHot, gpuSameCPU)
+	}
+}
+
+func TestSelectLeastLoadedNodeSkipsSaturatedAndThermalThrottled(t *testing.T) {
+	nodes := []ClusterNodeMetrics{
+		{NodeID: "slave-net-sat", Role: NodeRoleSlave, Status: NodeStatusOnline, NetUsagePct: 95, LoadScore: 20},
+		{NodeID: "slave-thermal", Role: NodeRoleSlave, Status: NodeStatusOnline, GPUThermalThrottling: true, LoadScore: 25},
+		{NodeID: "slave-ok", Role: NodeRoleSlave, Status: NodeStatusOnline, NetUsagePct: 30, LoadScore: 40},
+	}
+
+	picked, ok := SelectLeastLoadedNode(nodes, true)
+	if !ok {
+		t.Fatal("expected an online node to be selected")
+	}
+	if picked.NodeID != "slave-ok" {
+		t.Fatalf("expected slave-ok, got %s", picked.NodeID)
+	}
+}

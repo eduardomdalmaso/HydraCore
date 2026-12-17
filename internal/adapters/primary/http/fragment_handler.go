@@ -28,6 +28,18 @@ func NewFragmentHandler(uc ports.StreamUseCase) *FragmentHandler {
 	return &FragmentHandler{useCase: uc}
 }
 
+func (h *FragmentHandler) HandleStreamRecordings(w http.ResponseWriter, r *http.Request, streamID string, recParts []string) {
+	if len(recParts) >= 1 && recParts[0] == "export" {
+		serveClipExport(h.useCase, w, r, streamID)
+		return
+	}
+	if len(recParts) >= 1 && recParts[0] == "fragments" {
+		h.HandleStreamFragments(w, r, streamID, recParts[1:])
+		return
+	}
+	http.Error(w, `{"error":"not found"}`, http.StatusNotFound)
+}
+
 func (h *FragmentHandler) HandleStreamFragments(w http.ResponseWriter, r *http.Request, streamID string, subParts []string) {
 	callerTenant := middleware.GetTenantID(r.Context())
 	callerRole := middleware.GetUserRole(r.Context())

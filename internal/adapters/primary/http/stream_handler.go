@@ -250,16 +250,12 @@ func (h *Handler) handleStreamByID(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if len(parts) >= 3 && parts[1] == "recordings" && parts[2] == "fragments" {
+	if len(parts) >= 3 && parts[1] == "recordings" {
 		if _, err := checkOwnership(); err != nil {
 			http.Error(w, `{"error":"stream not found"}`, http.StatusNotFound)
 			return
 		}
-		var subParts []string
-		if len(parts) > 3 {
-			subParts = parts[3:]
-		}
-		h.fragHandler.HandleStreamFragments(w, r, streamID, subParts)
+		h.fragHandler.HandleStreamRecordings(w, r, streamID, parts[2:])
 		return
 	}
 

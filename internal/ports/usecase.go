@@ -51,6 +51,21 @@ type StreamUseCase interface {
 	// Stream Diagnostics & Anomaly Detection
 	GetStreamDiagnostics(ctx context.Context, streamID string) (*domain.AppError, error)
 	GetSystemDiagnostics(ctx context.Context) ([]*domain.AppError, error)
+
+	// Recording Server Archive Storage (Multi-Disk JBOD/Mirror/Parity, S3 & Cleaner)
+	GetArchiveStorageStatus(ctx context.Context) (*domain.ArchiveStorageConfig, *domain.ArchiveStorageStatus, error)
+	UpdateArchiveStorageConfig(ctx context.Context, cfg domain.ArchiveStorageConfig) (*domain.ArchiveStorageStatus, error)
+	ListDiskCandidates(ctx context.Context) ([]domain.DiskCandidate, error)
+	AddStorageDisk(ctx context.Context, disk domain.StorageDisk) (*domain.StorageDisk, error)
+	RemoveStorageDisk(ctx context.Context, diskID string) error
+	UpdateStorageCleaner(ctx context.Context, cfg domain.StorageCleanerConfig) (*domain.ArchiveStorageStatus, error)
+	RunStorageCleaner(ctx context.Context) (*domain.ArchiveStorageStatus, error)
+	TriggerParityRebuild(ctx context.Context) (int, error)
+	ExportRecordingClip(ctx context.Context, streamID string, from, to time.Time) ([]byte, string, error)
+
+	// Recording Server LAN Auto-Discovery (40400/UDP) & Live NATS Pairing
+	DiscoverRecordingServers(ctx context.Context) ([]domain.DiscoveredRecordingServer, error)
+	PairClusterNATS(ctx context.Context, natsURL string) error
 }
 
 

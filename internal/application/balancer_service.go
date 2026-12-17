@@ -2,9 +2,11 @@ package application
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"os"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -28,8 +30,11 @@ type BalancerService struct {
 	assignments      map[string]domain.StreamAssignment
 	streamSpecs      map[string]*domain.Stream
 	lastMigratedAt   map[string]time.Time
+	highTempStreaks  map[string]int
+	thermalThrottled map[string]bool
 	recentMigrations []domain.MigrationEvent
 	lastRebalanceAt  *time.Time
+	startedAt        time.Time
 
 	totalMigrations atomic.Uint64
 	rebalancing     atomic.Bool
@@ -68,12 +73,8 @@ func NewBalancerService(
 		assignments:    make(map[string]domain.StreamAssignment),
 		streamSpecs:    make(map[string]*domain.Stream),
 		lastMigratedAt: make(map[string]time.Time),
+		startedAt:      time.Now().UTC(),
 	}
-}
-
-// Role returns the configured cluster role (master or slave).
-func (b *BalancerService) Role() domain.NodeRole {
-	return b.role
 }
 
 // Start launches heartbeat publishing, NATS mesh subscriptions, and (on Master) the rebalance loop.
@@ -81,14 +82,18 @@ func (b *BalancerService) Start(parentCtx context.Context) {
 	ctx, cancel := context.WithCancel(parentCtx)
 	b.cancel = cancel
 
+	b.mu.Lock()
+	b.startedAt = time.Now().UTC()
+	b.mu.Unlock()
+
 	if b.mesh != nil {
 		if err := b.mesh.SubscribeNodeCommands(b.nodeID, b.handleRemoteAssign, b.handleRemoteUnassign); err != nil {
 			log.Printf("⚠️ [Cluster] Failed to subscribe node commands for %s: %v\n", b.nodeID, err)
 		}
+		if err := b.mesh.SubscribeHeartbeats(b.recordNodeHeartbeat); err != nil {
+			log.Printf("⚠️ [Cluster] Failed to subscribe heartbeats: %v\n", err)
+		}
 		if b.role == domain.NodeRoleMaster {
-			if err := b.mesh.SubscribeHeartbeats(b.recordNodeHeartbeat); err != nil {
-				log.Printf("⚠️ [Cluster] Failed to subscribe heartbeats: %v\n", err)
-			}
 			b.restoreAssignmentsFromKV(ctx)
 		}
 	}
@@ -121,21 +126,41 @@ func (b *BalancerService) DistributeStream(ctx context.Context, stream *domain.S
 		return err
 	}
 
+	mesh := b.getMesh()
 	targetID := b.nodeID
-	if b.role == domain.NodeRoleMaster && b.mesh != nil {
+	targetIP := b.localIP
+	pinned := strings.TrimSpace(stream.PinnedNodeID)
+
+	if pinned != "" {
+		targetID = pinned
+		b.mu.RLock()
+		if n, ok := b.nodes[pinned]; ok && n.IP != "" {
+			targetIP = n.IP
+		}
+		b.mu.RUnlock()
+	} else if b.role == domain.NodeRoleMaster && mesh != nil {
 		b.refreshNodeStatusesLocked()
 		b.mu.RLock()
 		nodes := b.snapshotNodesLocked()
 		b.mu.RUnlock()
 		if picked, ok := domain.SelectLeastLoadedNode(nodes, true); ok {
 			targetID = picked.NodeID
+			if picked.IP != "" {
+				targetIP = picked.IP
+			}
 		}
 	}
 
-	if targetID != b.nodeID && b.mesh != nil {
-		if err := b.mesh.AssignStream(ctx, targetID, stream); err != nil {
+	stream.RetransmitRTSPURL = buildRetransmitURL(targetIP, stream.StreamID)
+
+	if targetID != b.nodeID && mesh != nil {
+		if err := mesh.AssignStream(ctx, targetID, stream); err != nil {
+			if pinned != "" {
+				return fmt.Errorf("pinned server %q unreachable: %w", pinned, err)
+			}
 			log.Printf("⚠️ [Balancer] Remote assign to %s failed (%v); falling back to local node %s\n", targetID, err, b.nodeID)
 			targetID = b.nodeID
+			stream.RetransmitRTSPURL = buildRetransmitURL(b.localIP, stream.StreamID)
 		}
 	}
 
@@ -146,16 +171,18 @@ func (b *BalancerService) DistributeStream(ctx context.Context, stream *domain.S
 	}
 
 	assignment := domain.StreamAssignment{
-		StreamID:     stream.StreamID,
-		NodeID:       targetID,
-		TenantID:     stream.TenantID,
-		Protocol:     detectProtocol(stream.SourceURL),
-		SourceURL:    maskSourceURL(stream.SourceURL),
-		SubstreamURL: maskSourceURL(stream.SubstreamURL),
-		Codec:        stream.Codec,
-		IngestFPS:    stream.IngestFPS,
-		Status:       "online",
-		AssignedAt:   time.Now().UTC(),
+		StreamID:          stream.StreamID,
+		NodeID:            targetID,
+		PinnedNodeID:      pinned,
+		TenantID:          stream.TenantID,
+		Protocol:          detectProtocol(stream.SourceURL),
+		SourceURL:         maskSourceURL(stream.SourceURL),
+		SubstreamURL:      maskSourceURL(stream.SubstreamURL),
+		RetransmitRTSPURL: stream.RetransmitRTSPURL,
+		Codec:             stream.Codec,
+		IngestFPS:         stream.IngestFPS,
+		Status:            "online",
+		AssignedAt:        time.Now().UTC(),
 	}
 
 	b.mu.Lock()
@@ -163,8 +190,8 @@ func (b *BalancerService) DistributeStream(ctx context.Context, stream *domain.S
 	b.assignments[stream.StreamID] = assignment
 	b.mu.Unlock()
 
-	if b.mesh != nil {
-		_ = b.mesh.SaveClusterAssignment(ctx, assignment)
+	if mesh != nil {
+		_ = mesh.SaveClusterAssignment(ctx, assignment)
 	}
 	return nil
 }

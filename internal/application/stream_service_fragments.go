@@ -40,6 +40,10 @@ func (s *StreamService) SaveRecordingFragment(ctx context.Context, frag *domain.
 
 	s.RecordLog(domain.LogLevelInfo, "recordings", fmt.Sprintf("Saved recording fragment '%s' for stream '%s' (%.1fs, %d bytes)", frag.ID, frag.StreamID, frag.DurationSeconds, frag.FileSizeBytes), nil)
 
+	if aware, ok := s.fragRepo.(interface{ HandlesRecordingEvents() bool }); ok && aware.HandlesRecordingEvents() {
+		return nil
+	}
+
 	s.mu.Lock()
 	pub := s.recPublisher
 	s.mu.Unlock()

@@ -170,6 +170,8 @@ func GetCompleteHardwareTelemetry() domain.HardwareTelemetry {
 	// 4. POSIX / Windows SHM metrics
 	shmTel := GetSHMTelemetry()
 
+	// 5. Network bandwidth metrics
+	rxMbps, txMbps, linkMbps, netUsagePct := getNetworkBandwidth()
 
 	return domain.HardwareTelemetry{
 		Host: domain.HostHardware{
@@ -182,6 +184,10 @@ func GetCompleteHardwareTelemetry() domain.HardwareTelemetry {
 			HostTotalRAMMB:  hostTotalRAM,
 			HostUsedRAMMB:   hostUsedRAM,
 			HostRAMUsagePct: hostRAMPct,
+			NetRxMbps:       rxMbps,
+			NetTxMbps:       txMbps,
+			NetLinkMbps:     linkMbps,
+			NetUsagePct:     netUsagePct,
 		},
 		Memory:    memTel,
 		GPU:       gpuTel,

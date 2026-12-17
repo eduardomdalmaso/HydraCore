@@ -53,17 +53,23 @@ func main() {
 		syncCamerasFromDB(streamService)
 	}()
 
-	natsURL := os.Getenv("NATS_URL")
-	if natsURL == "" {
-		natsURL = "nats://localhost:4222"
+	clusterRole := domain.NodeRole(strings.ToLower(os.Getenv("CLUSTER_ROLE")))
+	if clusterRole != domain.NodeRoleSlave {
+		clusterRole = domain.NodeRoleMaster
 	}
-	natsPub, err := natsAdapter.NewStreamNATSPublisher(natsURL)
-	if err != nil {
-		log.Printf("⚠️ [HydraStream] NATS Event Mesh (%s) not reachable: %v (continuing standalone mode)\n", natsURL, err)
-	} else {
-		log.Printf("✅ [HydraStream] NATS Event Mesh connected to %s!\n", natsURL)
-		rtspIngestor.SetPublisher(natsPub)
-		streamService.SetRecordingPublisher(natsPub)
+
+	natsURL, autoDiscoverMaster := resolveInitialNATSURL(clusterRole)
+	var natsPub *natsAdapter.StreamNATSPublisher
+	if natsURL != "" {
+		var err error
+		natsPub, err = natsAdapter.NewStreamNATSPublisher(natsURL)
+		if err != nil {
+			log.Printf("⚠️ [HydraStream] NATS Event Mesh (%s) not reachable: %v (auto-discovery/standalone active)\n", natsURL, err)
+		} else {
+			log.Printf("✅ [HydraStream] NATS Event Mesh connected to %s!\n", natsURL)
+			rtspIngestor.SetPublisher(natsPub)
+			streamService.SetRecordingPublisher(natsPub)
+		}
 	}
 
 	port := os.Getenv("PORT")
@@ -77,10 +83,6 @@ func main() {
 	if natsPub != nil {
 		mesh = natsAdapter.NewClusterNATSMesh(natsPub.Conn())
 	}
-	clusterRole := domain.NodeRole(strings.ToLower(os.Getenv("CLUSTER_ROLE")))
-	if clusterRole != domain.NodeRoleSlave {
-		clusterRole = domain.NodeRoleMaster
-	}
 	nodeID := os.Getenv("NODE_ID")
 	balancer := application.NewBalancerService(
 		nodeID,
@@ -92,6 +94,16 @@ func main() {
 	)
 	streamService.SetClusterBalancer(balancer)
 	balancer.Start(context.Background())
+
+	var recPub ports.RecordingEventPublisher
+	if natsPub != nil {
+		recPub = natsPub
+	}
+	failoverRepo, stopStorage := setupStorageAndCloudFailover(streamService, balancer, recPub)
+	stopRecordingNode := startRecordingServerServices(
+		context.Background(), streamService, rtspIngestor, balancer, failoverRepo, natsPub, natsURL, autoDiscoverMaster,
+	)
+
 	server := &http.Server{
 		Addr:         port,
 		Handler:      httpAdapter.WithCORS(mux),
@@ -112,12 +124,11 @@ func main() {
 	<-quit
 
 	log.Println("🛑 [HydraStream] Shutting down Data Plane gracefully...")
+	stopRecordingNode()
+	stopStorage()
 	whepGW.CloseAll()
 	balancer.Stop()
 	httpAdapter.StopAllH264Bridges()
-	if natsPub != nil {
-		natsPub.Close()
-	}
 	if wspCmd != nil && wspCmd.Process != nil {
 		log.Println("🛑 [HydraStream] Terminating embedded Rust WSP Engine...")
 		_ = wspCmd.Process.Signal(syscall.SIGINT)

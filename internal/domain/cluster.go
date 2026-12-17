@@ -27,9 +27,15 @@ const (
 type ClusterNodeMetrics struct {
 	NodeID          string     `json:"node_id"`
 	Role            NodeRole   `json:"role"`
-	Hostname        string     `json:"hostname"`
-	IP              string     `json:"ip"`
-	APIBaseURL      string     `json:"api_base_url,omitempty"`
+	Hostname         string     `json:"hostname"`
+	OS               string     `json:"os,omitempty"`
+	IP               string     `json:"ip"`
+	ExternalIP       string     `json:"external_ip,omitempty"`
+	EnableExternalIP bool       `json:"enable_external_ip"`
+	HTTPPort         int        `json:"http_port,omitempty"`
+	LiveViewPort     int        `json:"live_view_port,omitempty"`
+	RTSPRelayPort    int        `json:"rtsp_relay_port,omitempty"`
+	APIBaseURL       string     `json:"api_base_url,omitempty"`
 	Status          NodeStatus `json:"status"`
 	CPUCores        int        `json:"cpu_cores"`
 	CPUUsagePct     float64    `json:"cpu_usage_pct"`
@@ -38,10 +44,16 @@ type ClusterNodeMetrics struct {
 	RAMUsagePct     float64    `json:"ram_usage_pct"`
 	GPUDetected     bool       `json:"gpu_detected"`
 	GPUModel        string     `json:"gpu_model,omitempty"`
-	GPUUtilPct      float64    `json:"gpu_util_pct"`
-	VRAMUsagePct    float64    `json:"vram_usage_pct"`
-	SHMOccupancyPct float64    `json:"shm_occupancy_pct"`
-	ActiveStreams   int        `json:"active_streams"`
+	GPUUtilPct           float64    `json:"gpu_util_pct"`
+	VRAMUsagePct         float64    `json:"vram_usage_pct"`
+	GPUTempC             float64    `json:"gpu_temp_c"`
+	GPUThermalThrottling bool       `json:"gpu_thermal_throttling"`
+	SHMOccupancyPct      float64    `json:"shm_occupancy_pct"`
+	NetRxMbps            float64    `json:"net_rx_mbps"`
+	NetTxMbps            float64    `json:"net_tx_mbps"`
+	NetLinkMbps          float64    `json:"net_link_mbps"`
+	NetUsagePct          float64    `json:"net_usage_pct"`
+	ActiveStreams        int        `json:"active_streams"`
 	TotalIngestFPS  float64    `json:"total_ingest_fps"`
 	LoadScore       float64    `json:"load_score"`
 	LastHeartbeat   time.Time  `json:"last_heartbeat"`
@@ -49,13 +61,15 @@ type ClusterNodeMetrics struct {
 
 // StreamAssignment maps a registered camera/stream to the node currently ingesting it.
 type StreamAssignment struct {
-	StreamID     string    `json:"stream_id"`
-	NodeID       string    `json:"node_id"`
-	TenantID     string    `json:"tenant_id,omitempty"`
-	Protocol     string    `json:"protocol"`
-	SourceURL    string    `json:"source_url"`
-	SubstreamURL string    `json:"substream_url,omitempty"`
-	Codec        string    `json:"codec"`
+	StreamID          string    `json:"stream_id"`
+	NodeID            string    `json:"node_id"`
+	PinnedNodeID      string    `json:"pinned_node_id,omitempty"`
+	TenantID          string    `json:"tenant_id,omitempty"`
+	Protocol          string    `json:"protocol"`
+	SourceURL         string    `json:"source_url"`
+	SubstreamURL      string    `json:"substream_url,omitempty"`
+	RetransmitRTSPURL string    `json:"retransmit_rtsp_url,omitempty"`
+	Codec             string    `json:"codec"`
 	IngestFPS    float64   `json:"ingest_fps"`
 	Status       string    `json:"status"`
 	AssignedAt   time.Time `json:"assigned_at"`
@@ -132,19 +146,30 @@ type RebalancePlanItem struct {
 	Reason   string
 }
 
-// CalculateLoadScore computes a 0-100 composite hardware & stream load score for a node.
+// CalculateLoadScore computes a 0-100 composite hardware, network, and stream load score for a node.
 func CalculateLoadScore(m ClusterNodeMetrics) float64 {
-	cpuWeight := 0.50
-	ramWeight := 0.25
-	gpuWeight := 0.15
 	streamPenalty := math.Min(25.0, float64(m.ActiveStreams)*2.0)
 
-	score := (m.CPUUsagePct * cpuWeight) + (m.RAMUsagePct * ramWeight)
+	var score float64
 	if m.GPUDetected {
 		gpuLoad := math.Max(m.GPUUtilPct, m.VRAMUsagePct)
-		score += gpuLoad * gpuWeight
+		score = (m.CPUUsagePct * 0.35) +
+			(m.RAMUsagePct * 0.20) +
+			(gpuLoad * 0.20) +
+			(m.NetUsagePct * 0.20) +
+			(m.SHMOccupancyPct * 0.05)
+		if m.GPUThermalThrottling {
+			score += 20.0
+		}
 	} else {
-		score += m.CPUUsagePct * gpuWeight
+		// CPU-only nodes saturate faster under H.265 passthrough/decode.
+		score = (m.CPUUsagePct * 0.50) +
+			(m.RAMUsagePct * 0.20) +
+			(m.NetUsagePct * 0.25) +
+			(m.SHMOccupancyPct * 0.05)
+		if m.CPUUsagePct > 70.0 {
+			score += (m.CPUUsagePct - 70.0) * 0.5
+		}
 	}
 	score += streamPenalty * 0.4
 
@@ -155,13 +180,32 @@ func CalculateLoadScore(m ClusterNodeMetrics) float64 {
 	return math.Round(math.Max(0, math.Min(100, score))*10) / 10
 }
 
+// isNodeSaturated returns true when CPU, RAM, GPU/VRAM, or Network exceeds VEZHA's 90% load cap.
+func isNodeSaturated(n ClusterNodeMetrics) bool {
+	if n.CPUUsagePct > 90.0 || n.RAMUsagePct > 90.0 || n.NetUsagePct >= 90.0 || n.GPUThermalThrottling {
+		return true
+	}
+	if n.GPUDetected && (n.GPUUtilPct > 90.0 || n.VRAMUsagePct > 90.0) {
+		return true
+	}
+	return false
+}
+
 // SelectLeastLoadedNode picks the best online node for a new stream registration.
 func SelectLeastLoadedNode(nodes []ClusterNodeMetrics, preferSlaves bool) (ClusterNodeMetrics, bool) {
-	var candidates []ClusterNodeMetrics
+	var online []ClusterNodeMetrics
+	var healthy []ClusterNodeMetrics
 	for _, n := range nodes {
 		if n.Status == NodeStatusOnline {
-			candidates = append(candidates, n)
+			online = append(online, n)
+			if !isNodeSaturated(n) {
+				healthy = append(healthy, n)
+			}
 		}
+	}
+	candidates := healthy
+	if len(candidates) == 0 {
+		candidates = online
 	}
 	if len(candidates) == 0 {
 		return ClusterNodeMetrics{}, false
@@ -180,28 +224,63 @@ func SelectLeastLoadedNode(nodes []ClusterNodeMetrics, preferSlaves bool) (Clust
 	return candidates[0], true
 }
 
-// PlanRebalance evaluates overloaded nodes against underloaded online nodes and proposes migrations.
+// PlanRebalance evaluates offline and overloaded nodes against underloaded online nodes, respecting PinnedNodeID.
 func PlanRebalance(nodes []ClusterNodeMetrics, assignments []StreamAssignment, cfg BalancerConfig) []RebalancePlanItem {
 	if !cfg.Enabled || len(nodes) < 2 || cfg.MaxMigrationsPerCycle <= 0 {
 		return nil
 	}
 
+	offlineSet := make(map[string]bool)
 	var overloaded []ClusterNodeMetrics
 	var targets []ClusterNodeMetrics
+	var healthyOnline []ClusterNodeMetrics
 
 	for _, n := range nodes {
 		if n.Status != NodeStatusOnline {
+			offlineSet[n.NodeID] = true
 			continue
+		}
+		if !isNodeSaturated(n) {
+			healthyOnline = append(healthyOnline, n)
 		}
 		if (n.CPUUsagePct >= cfg.HighCPUThresholdPct || n.LoadScore >= cfg.HighScoreThreshold) && n.ActiveStreams > 0 {
 			overloaded = append(overloaded, n)
-		} else if n.CPUUsagePct <= cfg.LowCPUThresholdPct {
+		} else if n.CPUUsagePct <= cfg.LowCPUThresholdPct && !isNodeSaturated(n) {
 			targets = append(targets, n)
 		}
 	}
 
-	if len(overloaded) == 0 || len(targets) == 0 {
-		return nil
+	sort.SliceStable(healthyOnline, func(i, j int) bool {
+		if healthyOnline[i].Role != healthyOnline[j].Role {
+			return healthyOnline[i].Role == NodeRoleSlave
+		}
+		return healthyOnline[i].LoadScore < healthyOnline[j].LoadScore
+	})
+
+	var plan []RebalancePlanItem
+	// 1. Offline Recording Server failover (skip streams pinned to a specific server).
+	if len(offlineSet) > 0 && len(healthyOnline) > 0 {
+		offIdx := 0
+		for _, a := range assignments {
+			if len(plan) >= cfg.MaxMigrationsPerCycle {
+				return plan
+			}
+			if !offlineSet[a.NodeID] || a.PinnedNodeID != "" {
+				continue
+			}
+			dst := healthyOnline[offIdx%len(healthyOnline)]
+			offIdx++
+			plan = append(plan, RebalancePlanItem{
+				StreamID: a.StreamID,
+				FromNode: a.NodeID,
+				ToNode:   dst.NodeID,
+				Reason:   "node_offline_failover",
+			})
+		}
+	}
+
+	if len(overloaded) == 0 || len(targets) == 0 || len(plan) >= cfg.MaxMigrationsPerCycle {
+		return plan
 	}
 
 	sort.SliceStable(overloaded, func(i, j int) bool {
@@ -211,9 +290,7 @@ func PlanRebalance(nodes []ClusterNodeMetrics, assignments []StreamAssignment, c
 		return targets[i].LoadScore < targets[j].LoadScore
 	})
 
-	var plan []RebalancePlanItem
 	targetIdx := 0
-
 	for _, src := range overloaded {
 		if len(plan) >= cfg.MaxMigrationsPerCycle {
 			break
@@ -222,7 +299,7 @@ func PlanRebalance(nodes []ClusterNodeMetrics, assignments []StreamAssignment, c
 			if len(plan) >= cfg.MaxMigrationsPerCycle || targetIdx >= len(targets) {
 				break
 			}
-			if a.NodeID != src.NodeID {
+			if a.NodeID != src.NodeID || a.PinnedNodeID != "" {
 				continue
 			}
 			dst := targets[targetIdx]

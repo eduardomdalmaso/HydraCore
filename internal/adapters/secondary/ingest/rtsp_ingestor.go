@@ -28,6 +28,7 @@ type ingestSession struct {
 	lastFrameTime      time.Time
 	mu                 sync.RWMutex
 	conn               net.Conn
+	sdpBody            string
 	err                error
 }
 

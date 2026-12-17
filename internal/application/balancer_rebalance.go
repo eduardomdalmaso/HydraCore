@@ -2,9 +2,13 @@ package application
 
 import (
 	"context"
+	"fmt"
 	"log"
+	"net"
 	"net/url"
 	"os"
+	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
@@ -155,15 +159,22 @@ func (b *BalancerService) publishLocalHeartbeat(ctx context.Context) {
 		totalFPS += st.IngestFPS
 	}
 
+	extIP := strings.TrimSpace(os.Getenv("EXTERNAL_IP"))
 	metrics := domain.ClusterNodeMetrics{
-		NodeID:         b.nodeID,
-		Role:           b.role,
-		IP:             b.localIP,
-		APIBaseURL:     b.apiBaseURL,
-		Status:         domain.NodeStatusOnline,
-		ActiveStreams:  total,
-		TotalIngestFPS: totalFPS,
-		LastHeartbeat:  time.Now().UTC(),
+		NodeID:           b.nodeID,
+		Role:             b.role,
+		OS:               runtime.GOOS,
+		IP:               b.localIP,
+		ExternalIP:       extIP,
+		EnableExternalIP: extIP != "",
+		HTTPPort:         envPortOrDefault("PORT", 8080),
+		LiveViewPort:     envPortOrDefault("WSP_PORT", 8085),
+		RTSPRelayPort:    envPortOrDefault("RTSP_RELAY_PORT", 8554),
+		APIBaseURL:       b.apiBaseURL,
+		Status:           domain.NodeStatusOnline,
+		ActiveStreams:    total,
+		TotalIngestFPS:   totalFPS,
+		LastHeartbeat:    time.Now().UTC(),
 	}
 	if hw != nil {
 		metrics.Hostname = hw.Host.Hostname
@@ -176,13 +187,18 @@ func (b *BalancerService) publishLocalHeartbeat(ctx context.Context) {
 		metrics.GPUModel = hw.GPU.Model
 		metrics.GPUUtilPct = hw.GPU.GPUUtilPct
 		metrics.VRAMUsagePct = hw.GPU.VRAMUsagePct
+		metrics.GPUTempC = hw.GPU.TempCelsius
 		metrics.SHMOccupancyPct = hw.SHM.OccupancyPct
+		metrics.NetRxMbps = hw.Host.NetRxMbps
+		metrics.NetTxMbps = hw.Host.NetTxMbps
+		metrics.NetLinkMbps = hw.Host.NetLinkMbps
+		metrics.NetUsagePct = hw.Host.NetUsagePct
 	}
 	metrics.LoadScore = domain.CalculateLoadScore(metrics)
 
 	b.recordNodeHeartbeat(metrics)
-	if b.mesh != nil {
-		_ = b.mesh.PublishNodeHeartbeat(ctx, metrics)
+	if mesh := b.getMesh(); mesh != nil {
+		_ = mesh.PublishNodeHeartbeat(ctx, metrics)
 	}
 }
 
@@ -199,6 +215,25 @@ func (b *BalancerService) recordNodeHeartbeat(m domain.ClusterNodeMetrics) {
 	m.Status = domain.NodeStatusOnline
 
 	b.mu.Lock()
+	if b.highTempStreaks == nil {
+		b.highTempStreaks = make(map[string]int)
+	}
+	if b.thermalThrottled == nil {
+		b.thermalThrottled = make(map[string]bool)
+	}
+	if m.GPUDetected {
+		if m.GPUTempC >= 83.0 {
+			b.highTempStreaks[m.NodeID]++
+			if b.highTempStreaks[m.NodeID] >= 3 {
+				b.thermalThrottled[m.NodeID] = true
+			}
+		} else if m.GPUTempC < 78.0 {
+			b.highTempStreaks[m.NodeID] = 0
+			b.thermalThrottled[m.NodeID] = false
+		}
+		m.GPUThermalThrottling = b.thermalThrottled[m.NodeID]
+		m.LoadScore = domain.CalculateLoadScore(m)
+	}
 	b.nodes[m.NodeID] = m
 	b.mu.Unlock()
 }
@@ -273,7 +308,30 @@ func cloneStream(s *domain.Stream) *domain.Stream {
 }
 
 func detectLocalIP() string {
-	h, _ := os.Hostname()
-	_ = h
+	addrs, err := net.InterfaceAddrs()
+	if err == nil {
+		for _, a := range addrs {
+			if ipnet, ok := a.(*net.IPNet); ok && !ipnet.IP.IsLoopback() {
+				if v4 := ipnet.IP.To4(); v4 != nil {
+					return v4.String()
+				}
+			}
+		}
+	}
 	return "127.0.0.1"
+}
+
+func envPortOrDefault(key string, def int) int {
+	raw := strings.TrimPrefix(strings.TrimSpace(os.Getenv(key)), ":")
+	if v, err := strconv.Atoi(raw); err == nil && v > 0 {
+		return v
+	}
+	return def
+}
+
+func buildRetransmitURL(host, streamID string) string {
+	if host == "" {
+		host = "127.0.0.1"
+	}
+	return fmt.Sprintf("rtsp://%s:%d/%s", host, envPortOrDefault("RTSP_RELAY_PORT", 8554), streamID)
 }
