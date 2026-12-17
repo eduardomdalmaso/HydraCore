@@ -1,7 +1,5 @@
 //! RTMP Video FLV packet decoding, AVCC to Annex-B conversion and SPS/PPS extraction
 
-use std::time::Instant;
-
 use crate::codec::{FLAG_DELTA_FRAME, FLAG_KEYFRAME, FLAG_SPS_PPS};
 use crate::transport::{FramePayload, BIT_ALL};
 

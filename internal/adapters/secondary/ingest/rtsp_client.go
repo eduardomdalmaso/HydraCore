@@ -231,7 +231,11 @@ func (r *RTSPIngestor) connectAndDemuxRTSP(ctx context.Context, sess *ingestSess
 	}
 
 	buf := make([]byte, 65536)
-	frameBuf := make([]byte, 0, 128*1024)
+	sdpCodec := "h264"
+	if upperSDP := strings.ToUpper(string(descBody)); strings.Contains(upperSDP, "H265") || strings.Contains(upperSDP, "HEVC") {
+		sdpCodec = "h265"
+	}
+	assembler := NewRTPAnnexBAssembler(sdpCodec)
 	var lastSeq uint16
 	hasSeq := false
 	lastKeepalive := time.Now()
@@ -294,19 +298,13 @@ func (r *RTSPIngestor) connectAndDemuxRTSP(ctx context.Context, sess *ingestSess
 					lastSeq = seq
 					hasSeq = true
 
-					marker := (buf[1] & 0x80) != 0
-					if shmWriter != nil && payloadLen > 12 {
-						frameBuf = append(frameBuf, buf[12:payloadLen]...)
-						if len(frameBuf) > 512*1024 {
-							frameBuf = frameBuf[:0]
-						}
-					}
-					if marker {
+					if au, isKey, complete := assembler.PushRTP(buf[:payloadLen]); complete {
 						atomic.AddUint64(&sess.framesTotal, 1)
-						if shmWriter != nil && len(frameBuf) > 0 {
-							_ = shmWriter.WriteFrame(uint64(time.Now().UnixMicro()), false, frameBuf)
-							frameBuf = frameBuf[:0]
+						if shmWriter != nil && len(au) > 0 {
+							_ = shmWriter.WriteFrame(uint64(time.Now().UnixMicro()), isKey, au)
 						}
+					} else if (buf[1] & 0x80) != 0 {
+						atomic.AddUint64(&sess.framesTotal, 1)
 					}
 
 					now := time.Now()

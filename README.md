@@ -157,6 +157,7 @@ HydraStream includes a high-performance **REST API** allowing users and orchestr
 
 - **Interactive Swagger UI Documentation:** `http://localhost:8080/swagger/`
 - **OpenAPI 3.0 Specification:** `http://localhost:8080/swagger/doc.json`
+- **Minimalist Embedded WebCodecs Bench (Mosaic, Playback, Storage & Cluster):** `http://localhost:8080/ui/`
 
 ### Endpoints Summary
 
@@ -177,6 +178,12 @@ HydraStream includes a high-performance **REST API** allowing users and orchestr
 | `DELETE` | `/whep/{stream_id}/sessions/{session_id}` | WHEP egress session teardown |
 | `GET` | `/api/v1/telemetry/stats` | Real-time Control Panel telemetry and SVG charts history |
 | `GET` | `/api/v1/info` | Dynamic hardware detection (GPU Model, VRAM, engine modes) |
+| `GET` | `/ui/` | Embedded minimalist 2-color WebCodecs Mosaic & Recording Server bench |
+| `GET` (WS) | `/api/v1/streams/{id}/wsp` | Binary 9-byte WSP Annex-B WebSocket stream (`?profile=sub\|main`) for W3C WebCodecs |
+| `GET` / `PUT` | `/api/v1/storage/config` | Multi-disk Archive Storage configuration (`jbod_spillover`, `mirror`, `parity` XOR, S3) |
+| `POST` | `/api/v1/storage/drives` | Add a mounted local disk drive to the Archive Storage pool |
+| `GET` | `/api/v1/storage/status` | Archive Storage capacity, parity degradation, and Cloud S3 failover status |
+| `POST` | `/api/v1/cluster/pair` | Live Master NATS pairing for standalone Recording Servers |
 | `GET` | `/api/v1/cluster/topology` | Real host node architecture, IP, GPU, and memory topology |
 | `GET` | `/healthz` & `/readyz` | Kubernetes liveness and readiness probes |
 | `GET` | `/metrics` | Prometheus metrics exporter |
@@ -211,6 +218,7 @@ HydraStream/
 │           └── shm/        # Go POSIX SHM inspection adapter
 ├── sdk/
 │   └── python/             # Python Zero-Copy Client SDK (`import hydrastream`)
+├── web/                    # Embedded Minimalist 2-Color W3C WebCodecs Bench (`go:embed`)
 ├── examples/
 │   └── python_consumer.py  # Python OpenCV & YOLO zero-copy consumer example
 ├── bin/                    # Compiled binaries & local MediaMTX server

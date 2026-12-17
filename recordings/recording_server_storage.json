@@ -1,0 +1,32 @@
+{
+  "config": {
+    "mode": "jbod_spillover",
+    "strict_size_check": false,
+    "s3_use_tls": false,
+    "updated_at": "2026-12-17T20:28:42.277953609Z"
+  },
+  "cleaner": {
+    "enabled": true,
+    "retention_days": 30,
+    "max_usage_pct": 90,
+    "pause_at_pct": 95
+  },
+  "disks": [
+    {
+      "id": "disk_default",
+      "path": "recordings",
+      "device": "/dev/sdd",
+      "role": "hot",
+      "filesystem": "ext4",
+      "max_usage_pct": 90,
+      "enabled": true,
+      "online": true,
+      "total_bytes": 0,
+      "used_bytes": 0,
+      "free_bytes": 0,
+      "usage_pct": 0,
+      "watermark": "",
+      "added_at": "2026-12-17T20:28:42.278108692Z"
+    }
+  ]
+}

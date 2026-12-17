@@ -17,7 +17,6 @@ path = "src/main.rs"
 libc = "0.2"
 memmap2 = "0.9"
 crossbeam-channel = "0.5"
-atomic-wait = "1.1"
 parking_lot = "0.12"
 tokio = { version = "1.0", features = ["sync", "rt", "rt-multi-thread", "macros", "time", "signal", "net", "io-util", "process"] }
 bytes = "1.0"
@@ -29,6 +28,9 @@ futures-util = "0.3"
 retina = "0.4.21"
 url = "2.5"
 md5 = "0.7"
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+atomic-wait = "1.1"
 
 [dev-dependencies]
 tempfile = "3.10"

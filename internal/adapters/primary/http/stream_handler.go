@@ -204,10 +204,14 @@ func (h *Handler) handleStreamByID(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if len(parts) >= 2 && parts[1] == "mjpeg" {
+	if len(parts) >= 2 && (parts[1] == "mjpeg" || parts[1] == "wsp") {
 		st, _ := h.useCase.GetStream(r.Context(), streamID)
 		if st == nil {
-			st = &domain.Stream{StreamID: streamID}
+			st = &domain.Stream{StreamID: streamID, Codec: "h264"}
+		}
+		if parts[1] == "wsp" {
+			h.handleWSP(w, r, st)
+			return
 		}
 		h.handleMJPEG(w, r, st)
 		return

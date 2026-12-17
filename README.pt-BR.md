@@ -157,6 +157,7 @@ O HydraStream inclui uma **API REST** de alta performance permitindo configurar 
 
 - **Documentação Swagger UI Interativa:** `http://localhost:8080/swagger/`
 - **Especificação OpenAPI 3.0:** `http://localhost:8080/swagger/doc.json`
+- **Bancada Embutida Minimalista WebCodecs (Mosaico, Playback, Storage & Cluster):** `http://localhost:8080/ui/`
 
 ### Tabela de Endpoints
 
@@ -177,6 +178,12 @@ O HydraStream inclui uma **API REST** de alta performance permitindo configurar 
 | `DELETE` | `/whep/{stream_id}/sessions/{session_id}` | Encerramento de sessão WHEP |
 | `GET` | `/api/v1/telemetry/stats` | Telemetria do Control Panel e histórico dos gráficos SVG ao vivo |
 | `GET` | `/api/v1/info` | Leitura dinâmica do hardware (modelo da GPU, VRAM, modos de aceleração) |
+| `GET` | `/ui/` | Bancada embutida minimalista (2 cores / 2 fontes) com Mosaico WebCodecs e Recording Server |
+| `GET` (WS) | `/api/v1/streams/{id}/wsp` | WebSocket binário WSP (9 bytes + Annex-B, `?profile=sub\|main`) para W3C WebCodecs |
+| `GET` / `PUT` | `/api/v1/storage/config` | Configuração do Archive Storage multi-disco (`jbod_spillover`, `mirror`, `parity` XOR, S3) |
+| `POST` | `/api/v1/storage/drives` | Adiciona um disco montado ao pool do Archive Storage |
+| `GET` | `/api/v1/storage/status` | Status de capacidade, degradação de paridade e failover Cloud S3 |
+| `POST` | `/api/v1/cluster/pair` | Pareamento NATS a quente de Recording Servers standalone com o Master |
 | `GET` | `/api/v1/cluster/topology` | Topologia e hardware do nó local (CPU, IP, GPU e memória) |
 | `GET` | `/healthz` & `/readyz` | Probes de liveness e readiness para Kubernetes |
 | `GET` | `/metrics` | Exportador de métricas para Prometheus |
@@ -211,6 +218,7 @@ HydraStream/
 │           └── shm/        # Adaptador Go para inspeção de POSIX SHM
 ├── sdk/
 │   └── python/             # SDK Python Zero-Copy (`import hydrastream`)
+├── web/                    # Bancada Minimalista W3C WebCodecs Embutida (`go:embed`, 2 cores / 2 fontes)
 ├── examples/
 │   └── python_consumer.py  # Exemplo de consumo zero-copy com OpenCV e YOLO
 ├── bin/                    # Binários compilados e servidor MediaMTX local

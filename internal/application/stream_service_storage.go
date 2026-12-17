@@ -12,7 +12,18 @@ import (
 	"hydrastream/internal/adapters/secondary/discovery"
 	"hydrastream/internal/adapters/secondary/storagepool"
 	"hydrastream/internal/domain"
+	"hydrastream/internal/ports"
 )
+
+// SubscribeStreamRTP exposes non-blocking raw RTP packets for zero-decode WSP WebCodecs streaming.
+func (s *StreamService) SubscribeStreamRTP(streamID string) (<-chan []byte, func()) {
+	if src, ok := s.ingestor.(ports.RTPStreamSource); ok && src != nil {
+		return src.SubscribeRTP(streamID)
+	}
+	ch := make(chan []byte)
+	close(ch)
+	return ch, func() {}
+}
 
 // SetArchiveManager attaches an initialized Recording Server ArchiveManager to StreamService.
 func (s *StreamService) SetArchiveManager(mgr *storagepool.ArchiveManager) {

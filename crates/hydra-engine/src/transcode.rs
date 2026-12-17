@@ -35,18 +35,29 @@ impl std::fmt::Display for TranscodeError {
 impl std::error::Error for TranscodeError {}
 
 /// Dynamically detects if any NVIDIA GPU is accessible on the system.
-/// Inspects `nvidia-smi` or `/dev/nvidiactl` without hardcoding any specific model.
+/// Inspects `nvidia-smi` across bare-metal Linux (`/dev/nvidiactl`, `/dev/nvidia0`) and WSL2 (`/dev/dxg`).
 pub fn detect_nvidia_gpu() -> Option<String> {
-    // 1. Fast check for Linux NVIDIA device nodes
+    // 1. Fast check for Linux / WSL2 NVIDIA device nodes
     #[cfg(target_os = "linux")]
     {
-        if !std::path::Path::new("/dev/nvidiactl").exists() && !std::path::Path::new("/dev/nvidia0").exists() {
+        let has_dev = std::path::Path::new("/dev/nvidiactl").exists()
+            || std::path::Path::new("/dev/nvidia0").exists()
+            || std::path::Path::new("/dev/dxg").exists();
+        if !has_dev {
             return None;
         }
     }
 
-    // 2. Query GPU info dynamically via nvidia-smi
-    let output = std::process::Command::new("nvidia-smi")
+    // 2. Query GPU info dynamically via nvidia-smi (PATH or WSL2 driver path)
+    let smi_bin = if std::path::Path::new("/usr/lib/wsl/lib/nvidia-smi").exists()
+        && std::process::Command::new("nvidia-smi").arg("-L").output().is_err()
+    {
+        "/usr/lib/wsl/lib/nvidia-smi"
+    } else {
+        "nvidia-smi"
+    };
+
+    let output = std::process::Command::new(smi_bin)
         .args(["--query-gpu=name,index", "--format=csv,noheader"])
         .output()
         .ok()?;

@@ -66,6 +66,7 @@ type StreamUseCase interface {
 	// Recording Server LAN Auto-Discovery (40400/UDP) & Live NATS Pairing
 	DiscoverRecordingServers(ctx context.Context) ([]domain.DiscoveredRecordingServer, error)
 	PairClusterNATS(ctx context.Context, natsURL string) error
+	SubscribeStreamRTP(streamID string) (<-chan []byte, func())
 }
 
 
