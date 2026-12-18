@@ -2,7 +2,12 @@ package application
 
 import (
 	"context"
+	"fmt"
 	"log"
+	"net"
+	"os"
+	"strconv"
+	"strings"
 	"time"
 
 	"hydrastream/internal/domain"
@@ -94,4 +99,60 @@ func (b *BalancerService) IsMasterOnline() bool {
 		return false
 	}
 	return now.Sub(b.startedAt) < ttl
+}
+
+func detectLocalIP() string {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return "127.0.0.1"
+	}
+	var fallback string
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		addrs, errA := iface.Addrs()
+		if errA != nil {
+			continue
+		}
+		for _, a := range addrs {
+			ipnet, ok := a.(*net.IPNet)
+			if !ok || ipnet.IP.IsLoopback() {
+				continue
+			}
+			v4 := ipnet.IP.To4()
+			if v4 == nil {
+				continue
+			}
+			s := v4.String()
+			if strings.HasPrefix(s, "10.255.255.") || strings.HasPrefix(s, "169.254.") {
+				continue
+			}
+			if strings.HasPrefix(s, "192.168.") || strings.HasPrefix(s, "10.") {
+				return s
+			}
+			if fallback == "" {
+				fallback = s
+			}
+		}
+	}
+	if fallback != "" {
+		return fallback
+	}
+	return "127.0.0.1"
+}
+
+func envPortOrDefault(key string, def int) int {
+	raw := strings.TrimPrefix(strings.TrimSpace(os.Getenv(key)), ":")
+	if v, err := strconv.Atoi(raw); err == nil && v > 0 {
+		return v
+	}
+	return def
+}
+
+func buildRetransmitURL(host, streamID string) string {
+	if host == "" {
+		host = "127.0.0.1"
+	}
+	return fmt.Sprintf("rtsp://%s:%d/%s", host, envPortOrDefault("RTSP_RELAY_PORT", 8554), streamID)
 }

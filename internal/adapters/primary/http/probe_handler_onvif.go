@@ -163,6 +163,10 @@ func (h *Handler) probeONVIF(w http.ResponseWriter, r *http.Request, req StreamP
 	if port <= 0 {
 		port = 80
 	}
+	if port == 554 || port == 8554 {
+		h.probeRTSP(w, req)
+		return
+	}
 
 	start := time.Now()
 	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
@@ -176,11 +180,11 @@ func (h *Handler) probeONVIF(w http.ResponseWriter, r *http.Request, req StreamP
 	})
 
 	if err != nil {
-		_ = json.NewEncoder(w).Encode(StreamProbeResponse{
-			Online:    false,
-			LatencyMs: time.Since(start).Milliseconds(),
-			Error:     fmt.Sprintf("Falha na comunicação ONVIF com %s:%d: %v", ip, port, err),
-		})
+		// Fallback seamlessly to authenticated RTSP probe on :554 when camera has ONVIF disabled or restricted
+		reqRTSP := req
+		reqRTSP.IPAddress = ip
+		reqRTSP.Port = 554
+		h.probeRTSP(w, reqRTSP)
 		return
 	}
 
@@ -232,17 +236,22 @@ func (h *Handler) probeONVIF(w http.ResponseWriter, r *http.Request, req StreamP
 		}
 	}
 
+	mainRTSP := injectCredsURL(dev.RTSPURL, req.Username, req.Password)
+	subRTSP := deriveSubstreamURL(mainRTSP, dev, req.Username, req.Password)
 	_ = json.NewEncoder(w).Encode(StreamProbeResponse{
-		Online:       true,
-		LatencyMs:    latency,
-		Codec:        codec,
-		Resolution:   res,
-		FPS:          fps,
-		SnapshotURL:  dev.SnapshotURL,
-		Manufacturer: dev.Manufacturer,
-		Model:        dev.Model,
-		Firmware:     dev.FirmwareVersion,
-		SerialNumber: dev.SerialNumber,
-		RTSPURL:      dev.RTSPURL,
+		Online:         true,
+		LatencyMs:      latency,
+		Codec:          codec,
+		Resolution:     res,
+		FPS:            fps,
+		SnapshotURL:    dev.SnapshotURL,
+		Manufacturer:   dev.Manufacturer,
+		Model:          dev.Model,
+		Firmware:       dev.FirmwareVersion,
+		SerialNumber:   dev.SerialNumber,
+		RTSPURL:        mainRTSP,
+		SubstreamURL:   subRTSP,
+		ONVIFAvailable: true,
+		ONVIFPort:      dev.Port,
 	})
 }

@@ -2,13 +2,10 @@ package application
 
 import (
 	"context"
-	"fmt"
 	"log"
-	"net"
 	"net/url"
 	"os"
 	"runtime"
-	"strconv"
 	"strings"
 	"time"
 
@@ -305,33 +302,4 @@ func cloneStream(s *domain.Stream) *domain.Stream {
 	}
 	cp := *s
 	return &cp
-}
-
-func detectLocalIP() string {
-	addrs, err := net.InterfaceAddrs()
-	if err == nil {
-		for _, a := range addrs {
-			if ipnet, ok := a.(*net.IPNet); ok && !ipnet.IP.IsLoopback() {
-				if v4 := ipnet.IP.To4(); v4 != nil {
-					return v4.String()
-				}
-			}
-		}
-	}
-	return "127.0.0.1"
-}
-
-func envPortOrDefault(key string, def int) int {
-	raw := strings.TrimPrefix(strings.TrimSpace(os.Getenv(key)), ":")
-	if v, err := strconv.Atoi(raw); err == nil && v > 0 {
-		return v
-	}
-	return def
-}
-
-func buildRetransmitURL(host, streamID string) string {
-	if host == "" {
-		host = "127.0.0.1"
-	}
-	return fmt.Sprintf("rtsp://%s:%d/%s", host, envPortOrDefault("RTSP_RELAY_PORT", 8554), streamID)
 }

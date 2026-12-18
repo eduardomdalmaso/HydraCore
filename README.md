@@ -38,6 +38,7 @@ In scaled computer vision and video analytics pipelines, running multiple downst
 - **Direct Ultralytics & OpenCV Bridge:** Delivers pre-decoded matrices (`numpy.ndarray` / `cv::Mat`) directly into Ultralytics YOLO (`model.predict(frame)`) or standard OpenCV code, eliminating `VideoCapture` completely.
 - **Smart Per-Consumer FPS Throttling:** Allows each analytics worker to register its desired sampling rate (e.g., Worker A @ 2 FPS, Worker B @ 15 FPS), skipping unneeded decoding/fan-out.
 - **Dynamic Hardware & Node Discovery:** Automatically detects host CPU cores, active NVIDIA GPU model/VRAM, and scales seamlessly from single-host standalone to distributed Kubernetes clusters.
+- **Embedded NATS JetStream Broker (:4222):** Automatically boots an official in-process Go NATS v2 + JetStream server (`HYDRA_EVENTS`, `HYDRA_RECORDINGS`) on Master nodes when no external broker is running, enabling zero-dependency single-binary deployment and automatic Recording Server mesh pairing.
 
 ---
 

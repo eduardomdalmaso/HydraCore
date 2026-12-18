@@ -98,11 +98,12 @@ func (h *Handler) probeRTSP(w http.ResponseWriter, req StreamProbeRequest) {
 	ip := req.IPAddress
 	port := req.Port
 
+	userInsertedURL := strings.TrimSpace(req.URL) != ""
 	if targetURL == "" && ip != "" {
-		if port <= 0 {
+		if port <= 0 || port == 2020 || port == 80 {
 			port = 554
 		}
-		targetURL = fmt.Sprintf("rtsp://%s:%d/live", ip, port)
+		targetURL = fmt.Sprintf("rtsp://%s:%d/stream1", ip, port)
 	}
 
 	host := ip
@@ -149,9 +150,8 @@ func (h *Handler) probeRTSP(w http.ResponseWriter, req StreamProbeRequest) {
 		onvifChan <- h.autoScanONVIF(host, authUser, authPass)
 	}()
 
-	if req.Username != "" && !strings.Contains(targetURL, "@") {
-		auth := fmt.Sprintf("%s:%s@", req.Username, req.Password)
-		targetURL = strings.Replace(targetURL, "rtsp://", "rtsp://"+auth, 1)
+	if authUser != "" {
+		targetURL = injectCredsURL(targetURL, authUser, authPass)
 	}
 	targetURL = strings.Replace(targetURL, "%24", "$", -1)
 
@@ -165,8 +165,21 @@ func (h *Handler) probeRTSP(w http.ResponseWriter, req StreamProbeRequest) {
 	case <-time.After(1 * time.Second):
 	}
 
-	// Priority 1: High-Performance Native Rust Retina Client (Fast Digest MD5/SHA-256 Auth, ~60ms)
-	if rustRes, errRust := rust.ProbeRTSPNativeRust(targetURL, 3*time.Second); errRust == nil && rustRes != nil && rustRes.Online {
+	candidates := []string{targetURL}
+	if !userInsertedURL && host != "" {
+		candidates = candidateRTSPURLsForHost(host, port, onvifDev, authUser, authPass)
+	}
+
+	// Priority 1: High-Performance Native Rust Retina Client across candidate paths
+	var rustRes *rust.RustProbeResult
+	for _, cand := range candidates {
+		if resR, errR := rust.ProbeRTSPNativeRust(cand, 2500*time.Millisecond); errR == nil && resR != nil && resR.Online {
+			targetURL = cand
+			rustRes = resR
+			break
+		}
+	}
+	if rustRes != nil {
 		var b64Snap string
 		if data, errSnap := rust.CaptureSnapshotNativeRust(targetURL, tmpFile, 4*time.Second); errSnap == nil && len(data) > 0 {
 			targetStreamID := req.StreamID
@@ -184,13 +197,14 @@ func (h *Handler) probeRTSP(w http.ResponseWriter, req StreamProbeRequest) {
 		}
 
 		resp := StreamProbeResponse{
-			Online:      true,
-			LatencyMs:   rustRes.LatencyMs,
-			Codec:       rustRes.Codec,
-			Resolution:  rustRes.Resolution,
-			FPS:         rustRes.FPS,
-			SnapshotURL: b64Snap,
-			RTSPURL:     targetURL,
+			Online:       true,
+			LatencyMs:    rustRes.LatencyMs,
+			Codec:        rustRes.Codec,
+			Resolution:   rustRes.Resolution,
+			FPS:          rustRes.FPS,
+			SnapshotURL:  b64Snap,
+			RTSPURL:      targetURL,
+			SubstreamURL: deriveSubstreamURL(targetURL, onvifDev, authUser, authPass),
 		}
 		if onvifDev != nil {
 			resp.ONVIFAvailable = true
@@ -236,13 +250,14 @@ func (h *Handler) probeRTSP(w http.ResponseWriter, req StreamProbeRequest) {
 			codec, res, fps := extractMediaInfoFromFFmpeg(outStr)
 
 			resp := StreamProbeResponse{
-				Online:      true,
-				LatencyMs:   time.Since(start).Milliseconds(),
-				Codec:       codec,
-				Resolution:  res,
-				FPS:         fps,
-				SnapshotURL: b64,
-				RTSPURL:     targetURL,
+				Online:       true,
+				LatencyMs:    time.Since(start).Milliseconds(),
+				Codec:        codec,
+				Resolution:   res,
+				FPS:          fps,
+				SnapshotURL:  b64,
+				RTSPURL:      targetURL,
+				SubstreamURL: deriveSubstreamURL(targetURL, onvifDev, authUser, authPass),
 			}
 			if onvifDev != nil {
 				resp.ONVIFAvailable = true

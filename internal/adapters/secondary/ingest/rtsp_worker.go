@@ -27,6 +27,9 @@ func (r *RTSPIngestor) runWorker(ctx context.Context, sess *ingestSession, strea
 			return
 		default:
 			err := r.connectAndDemuxRTSP(ctx, sess)
+			if ctx.Err() != nil {
+				return
+			}
 			if err != nil {
 				sess.mu.Lock()
 				sess.status = "reconnecting"

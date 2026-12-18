@@ -1,0 +1,17 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             x:Class="HydraDesktop.UI.Views.MosaicView">
+  <Grid RowDefinitions="Auto,*" Margin="12">
+    <Grid Grid.Row="0" ColumnDefinitions="*,Auto" Margin="0,0,0,10">
+      <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6">
+        <Button x:Name="Btn1x1" Classes="ghost" Content="1x1" Click="OnGrid1x1" />
+        <Button x:Name="Btn2x2" Classes="primary" Content="2x2" Click="OnGrid2x2" />
+        <Button x:Name="Btn3x3" Classes="ghost" Content="3x3" Click="OnGrid3x3" />
+        <Button x:Name="Btn4x4" Classes="ghost" Content="4x4" Click="OnGrid4x4" />
+      </StackPanel>
+      <Button Grid.Column="1" Classes="ghost" Content="ATUALIZAR" Click="OnRefresh" />
+    </Grid>
+
+    <UniformGrid Grid.Row="1" x:Name="MosaicUniformGrid" Columns="2" />
+  </Grid>
+</UserControl>

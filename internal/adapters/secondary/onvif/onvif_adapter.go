@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"strings"
@@ -27,12 +28,23 @@ func NewONVIFAdapter() ports.ONVIFDiscoverer {
 	}
 }
 
-// Discover broadcasts WS-Discovery probe packets on the local subnet.
+// Discover broadcasts WS-Discovery probe packets and falls back to NAT/WSL2-aware LAN RTSP/ONVIF scanning.
 func (a *Adapter) Discover(ctx context.Context, timeout time.Duration) ([]domain.ONVIFDevice, error) {
 	if timeout <= 0 {
 		timeout = 2500 * time.Millisecond
 	}
-	return performWSDiscovery(ctx, timeout)
+	devices, err := performWSDiscovery(ctx, timeout)
+	seenIP := make(map[string]bool, len(devices))
+	for _, d := range devices {
+		seenIP[d.IPAddress] = true
+	}
+	for _, extra := range scanLANRTSPAndONVIF(ctx, 4500*time.Millisecond) {
+		if !seenIP[extra.IPAddress] {
+			seenIP[extra.IPAddress] = true
+			devices = append(devices, extra)
+		}
+	}
+	return devices, err
 }
 
 func captureSnapshotFromRTSP(ctx context.Context, rtspURL string) ([]byte, error) {
@@ -70,9 +82,9 @@ func (a *Adapter) ProbeDevice(ctx context.Context, ipAddress string, port int, u
 
 	mfg, model, fw, serial, err := a.soap.getDeviceInformation(ctx, endpoint, username, password)
 	if err != nil {
-		// Try alternative ONVIF port 8899, 8000 or 8080 if 80 failed
+		// Try alternative ONVIF port 2020 (Tapo), 8899, 8000 or 8080 if 80 failed
 		if port == 80 {
-			for _, altPort := range []int{8899, 8000, 8080} {
+			for _, altPort := range []int{2020, 8899, 8000, 8080} {
 				altEndpoint := fmt.Sprintf("http://%s:%d/onvif/device_service", ipAddress, altPort)
 				if m, mod, f, s, err2 := a.soap.getDeviceInformation(ctx, altEndpoint, username, password); err2 == nil {
 					endpoint = altEndpoint
@@ -99,6 +111,7 @@ func (a *Adapter) ProbeDevice(ctx context.Context, ipAddress string, port int, u
 	for i := range profiles {
 		uri, err := a.soap.getStreamURI(ctx, mediaEndpoint, username, password, profiles[i].Token)
 		if err == nil && uri != "" {
+			uri = injectONVIFRTSPAuth(uri, username, password)
 			profiles[i].RTSPStream = uri
 			if defaultRTSP == "" {
 				defaultRTSP = uri
@@ -107,11 +120,11 @@ func (a *Adapter) ProbeDevice(ctx context.Context, ipAddress string, port int, u
 	}
 
 	if defaultRTSP == "" {
-		if username != "" && password != "" {
-			defaultRTSP = fmt.Sprintf("rtsp://%s:%s@%s:554/live/ch0", username, password, ipAddress)
-		} else {
-			defaultRTSP = fmt.Sprintf("rtsp://%s:554/live/ch0", ipAddress)
+		path := "/live/ch0"
+		if port == 2020 {
+			path = "/stream1"
 		}
+		defaultRTSP = injectONVIFRTSPAuth(fmt.Sprintf("rtsp://%s:554%s", ipAddress, path), username, password)
 	}
 
 	cleanIP := strings.ReplaceAll(ipAddress, ".", "_")
@@ -165,6 +178,22 @@ func (a *Adapter) ProbeDevice(ctx context.Context, ipAddress string, port int, u
 
 // GetStreamURI retrieves the RTSP stream URL for a given profile token.
 func (a *Adapter) GetStreamURI(ctx context.Context, xaddr, username, password, profileToken string) (string, error) {
-	return a.soap.getStreamURI(ctx, xaddr, username, password, profileToken)
+	uri, err := a.soap.getStreamURI(ctx, xaddr, username, password, profileToken)
+	if err != nil {
+		return "", err
+	}
+	return injectONVIFRTSPAuth(uri, username, password), nil
+}
+
+func injectONVIFRTSPAuth(rawURI, username, password string) string {
+	if rawURI == "" || username == "" {
+		return rawURI
+	}
+	u, err := url.Parse(rawURI)
+	if err != nil || u.User != nil {
+		return rawURI
+	}
+	u.User = url.UserPassword(username, password)
+	return u.String()
 }
 

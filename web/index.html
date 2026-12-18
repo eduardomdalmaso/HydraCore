@@ -55,30 +55,40 @@
         <div class="panel-grid">
           <div class="card">
             <div class="card-title" data-i18n="cam_add_title">PROBE & REGISTRO DE CAMERA</div>
-            <div class="field">
-              <label data-i18n="protocol">PROTOCOLO</label>
-              <select id="cam-proto">
-                <option value="rtsp">RTSP</option>
-                <option value="rtmp">RTMP</option>
-                <option value="onvif">ONVIF</option>
-                <option value="file">FILE / LOOP</option>
-              </select>
+            <div class="row-eq">
+              <div class="field">
+                <label data-i18n="protocol">PROTOCOLO</label>
+                <select id="cam-proto">
+                  <option value="onvif">ONVIF</option>
+                  <option value="rtsp" selected>RTSP</option>
+                  <option value="rtmp">RTMP</option>
+                  <option value="file">FILE / LOOP</option>
+                </select>
+              </div>
+              <div class="field"><label>STREAM ID</label><input id="cam-id" placeholder="cam_10_0_0_64"></div>
             </div>
-            <div class="field"><label>STREAM ID</label><input id="cam-id" placeholder="cam_entrance_01"></div>
-            <div class="field"><label>SOURCE URL</label><input id="cam-url" placeholder="rtsp://192.168.1.50:554/stream1"></div>
-            <div class="field"><label>SUBSTREAM URL</label><input id="cam-sub-url" placeholder="rtsp://192.168.1.50:554/stream2"></div>
-            <div class="field"><label>CODEC</label>
-              <select id="cam-codec">
-                <option value="h264">H264</option>
-                <option value="h265">H265</option>
-              </select>
+            <div class="row-2">
+              <div class="field"><label data-i18n="host_ip">IP / HOST</label><input id="cam-host" placeholder="10.0.0.64"></div>
+              <div class="field"><label data-i18n="port">PORTA</label><input id="cam-port" type="number" placeholder="554"></div>
             </div>
-            <div class="field"><label>PINNED NODE ID</label><input id="cam-pinned" placeholder="opcional"></div>
+            <div class="row-eq">
+              <div class="field"><label data-i18n="username">USUARIO</label><input id="cam-user" autocomplete="off" placeholder="admin"></div>
+              <div class="field"><label data-i18n="password">SENHA</label><input id="cam-pass" type="password" autocomplete="new-password" placeholder="********"></div>
+            </div>
+            <div class="field"><label>SOURCE URL</label><input id="cam-url" placeholder="rtsp://usuario:senha@10.0.0.64:554/stream1"></div>
+            <div class="field"><label>SUBSTREAM URL</label><input id="cam-sub-url" placeholder="rtsp://usuario:senha@10.0.0.64:554/stream2"></div>
+            <div class="row-eq">
+              <div class="field"><label>CODEC</label>
+                <select id="cam-codec"><option value="h264">H264</option><option value="h265">H265</option></select>
+              </div>
+              <div class="field"><label>PINNED NODE ID</label><input id="cam-pinned" placeholder="opcional"></div>
+            </div>
             <div class="btn-row">
-              <button class="btn" id="btn-probe" data-i18n="probe">PROBE</button>
               <button class="btn" id="btn-onvif-scan" data-i18n="onvif_scan">ONVIF SCAN</button>
+              <button class="btn" id="btn-probe" data-i18n="probe">PROBE</button>
               <button class="btn btn-primary" id="btn-save-cam" data-i18n="save">SALVAR</button>
             </div>
+            <div id="onvif-results" class="scan-list hidden"></div>
             <div id="cam-probe-out" class="status-box muted">--</div>
           </div>
           <div class="card">

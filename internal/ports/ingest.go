@@ -18,3 +18,8 @@ type StreamIngestor interface {
 type RTPStreamSource interface {
 	SubscribeRTP(streamID string) (<-chan []byte, func())
 }
+
+// AnnexBStreamSource provides complete reassembled Annex-B access units with 90kHz monotonic RTP timestamps and instant GOP replay.
+type AnnexBStreamSource interface {
+	SubscribeAnnexB(streamID string) (<-chan domain.AnnexBFrame, func())
+}

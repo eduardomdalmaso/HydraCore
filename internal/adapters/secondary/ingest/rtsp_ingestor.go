@@ -4,6 +4,7 @@ import (
 	"context"
 	"math"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -45,6 +46,7 @@ type RTSPIngestor struct {
 	publisher StreamEventPublisher
 	dialSem   chan struct{}
 	hub       *rtpHub
+	auHub     *annexBHub
 }
 
 // NewRTSPIngestor creates a new RTSPIngestor adapter.
@@ -53,6 +55,7 @@ func NewRTSPIngestor() *RTSPIngestor {
 		sessions: make(map[string]*ingestSession),
 		dialSem:  make(chan struct{}, 24),
 		hub:      newRTPHub(),
+		auHub:    newAnnexBHub(),
 	}
 }
 
@@ -147,9 +150,20 @@ func (r *RTSPIngestor) GetIngestStats(ctx context.Context, streamID string) (*do
 		errMsg = sess.err.Error()
 	}
 
+	var detectedCodec string
+	if sess.sdpBody != "" {
+		upperSDP := strings.ToUpper(sess.sdpBody)
+		if strings.Contains(upperSDP, "H265") || strings.Contains(upperSDP, "HEVC") {
+			detectedCodec = "h265"
+		} else if strings.Contains(upperSDP, "H264") {
+			detectedCodec = "h264"
+		}
+	}
+
 	return &domain.IngestStats{
 		StreamID:           sess.streamID,
 		Status:             sess.status,
+		DetectedCodec:      detectedCodec,
 		IngestFPS:          math.Round(fps*100) / 100,
 		DecodeFPS:          math.Round(decodeFPS*100) / 100,
 		BitrateKbps:        math.Round(bitrateKbps*100) / 100,

@@ -59,17 +59,11 @@ func main() {
 	}
 
 	natsURL, autoDiscoverMaster := resolveInitialNATSURL(clusterRole)
-	var natsPub *natsAdapter.StreamNATSPublisher
-	if natsURL != "" {
-		var err error
-		natsPub, err = natsAdapter.NewStreamNATSPublisher(natsURL)
-		if err != nil {
-			log.Printf("⚠️ [HydraStream] NATS Event Mesh (%s) not reachable: %v (auto-discovery/standalone active)\n", natsURL, err)
-		} else {
-			log.Printf("✅ [HydraStream] NATS Event Mesh connected to %s!\n", natsURL)
-			rtspIngestor.SetPublisher(natsPub)
-			streamService.SetRecordingPublisher(natsPub)
-		}
+	natsPub, embeddedNATS := connectOrStartEmbeddedJetStream(clusterRole, natsURL)
+	if natsPub != nil {
+		log.Printf("✅ [HydraStream] NATS Event Mesh (JetStream) connected to %s!\n", natsURL)
+		rtspIngestor.SetPublisher(natsPub)
+		streamService.SetRecordingPublisher(natsPub)
 	}
 
 	port := os.Getenv("PORT")
@@ -128,6 +122,10 @@ func main() {
 	stopStorage()
 	whepGW.CloseAll()
 	balancer.Stop()
+	if embeddedNATS != nil {
+		log.Println("🛑 [HydraStream] Shutting down embedded NATS JetStream Broker...")
+		embeddedNATS.Close()
+	}
 	httpAdapter.StopAllH264Bridges()
 	if wspCmd != nil && wspCmd.Process != nil {
 		log.Println("🛑 [HydraStream] Terminating embedded Rust WSP Engine...")

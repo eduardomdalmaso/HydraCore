@@ -53,6 +53,9 @@ func (h *Handler) handleWSP(w http.ResponseWriter, r *http.Request, st *domain.S
 		return
 	}
 	defer conn.Close()
+	if tcpConn, ok := conn.(*net.TCPConn); ok {
+		_ = tcpConn.SetNoDelay(true)
+	}
 
 	sum := sha1.Sum([]byte(wsKey + wsGUID))
 	accept := base64.StdEncoding.EncodeToString(sum[:])
@@ -98,10 +101,17 @@ func (h *Handler) handleWSP(w http.ResponseWriter, r *http.Request, st *domain.S
 	done := make(chan struct{})
 	go readWSControlLoop(conn, done)
 
-	rtpCh, unsub := h.useCase.SubscribeStreamRTP(targetID)
-	defer unsub()
+	auCh, unsubAU := h.useCase.SubscribeStreamAnnexB(targetID)
+	defer unsubAU()
+	rtpCh, unsubRTP := h.useCase.SubscribeStreamRTP(targetID)
+	defer func() {
+		if unsubRTP != nil {
+			unsubRTP()
+		}
+	}()
 
 	assembler := ingest.NewRTPAnnexBAssembler(st.Codec)
+	sentCodecSync := false
 	pingTicker := time.NewTicker(15 * time.Second)
 	defer pingTicker.Stop()
 
@@ -115,15 +125,35 @@ func (h *Handler) handleWSP(w http.ResponseWriter, r *http.Request, st *domain.S
 			if err := writeWSFrame(conn, wsOpcodePing, nil); err != nil {
 				return
 			}
+		case frame, ok := <-auCh:
+			if !ok {
+				auCh = nil
+				continue
+			}
+			// Live RTSP streams push complete Annex-B frames via auCh; detach raw RTP fallback immediately.
+			if unsubRTP != nil {
+				unsubRTP()
+				unsubRTP = nil
+				rtpCh = nil
+			}
+			if !sentCodecSync && frame.Codec != "" && !strings.EqualFold(frame.Codec, st.Codec) {
+				sentCodecSync = true
+				syncMeta, _ := json.Marshal(map[string]interface{}{"type": "stream_info", "stream_id": targetID, "codec": frame.Codec})
+				_ = writeWSFrame(conn, wsOpcodeText, syncMeta)
+			}
+			wspFrame := packWSPBinary(frame.IsKeyframe, frame.TimestampUs, frame.Data)
+			if err := writeWSFrame(conn, wsOpcodeBinary, wspFrame); err != nil {
+				return
+			}
 		case pkt, ok := <-rtpCh:
 			if !ok {
 				return
 			}
-			au, isKey, complete := assembler.PushRTP(pkt)
+			au, isKey, mediaTSUs, complete := assembler.PushRTPWithTS(pkt)
 			if !complete || len(au) == 0 {
 				continue
 			}
-			wspFrame := packWSPBinary(isKey, uint64(time.Now().UnixMicro()), au)
+			wspFrame := packWSPBinary(isKey, mediaTSUs, au)
 			if err := writeWSFrame(conn, wsOpcodeBinary, wspFrame); err != nil {
 				return
 			}
@@ -163,14 +193,13 @@ func writeWSFrame(conn net.Conn, firstByte byte, payload []byte) error {
 		hdrLen = 10
 	}
 
-	if _, err := conn.Write(hdr[:hdrLen]); err != nil {
-		return err
-	}
+	buf := make([]byte, hdrLen+n)
+	copy(buf, hdr[:hdrLen])
 	if n > 0 {
-		_, err := conn.Write(payload)
-		return err
+		copy(buf[hdrLen:], payload)
 	}
-	return nil
+	_, err := conn.Write(buf)
+	return err
 }
 
 func readWSControlLoop(conn net.Conn, done chan struct{}) {

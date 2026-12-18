@@ -79,4 +79,10 @@ th { font-size: 10px; text-transform: uppercase; letter-spacing: 0.05em; color: 
   border: 1px solid var(--fg-14);
   font-family: var(--f-mono);
   font-size: 11px;
+  word-break: break-all;
 }
+
+.row-2 { display: grid; grid-template-columns: 2fr 1fr; gap: 8px; }
+.row-eq { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.scan-list { display: flex; flex-direction: column; gap: 4px; margin-top: 8px; }
+.scan-item { text-align: left; font-family: var(--f-mono); font-size: 11px; padding: 6px 8px; }

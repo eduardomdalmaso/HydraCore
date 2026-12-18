@@ -67,6 +67,7 @@ type StreamUseCase interface {
 	DiscoverRecordingServers(ctx context.Context) ([]domain.DiscoveredRecordingServer, error)
 	PairClusterNATS(ctx context.Context, natsURL string) error
 	SubscribeStreamRTP(streamID string) (<-chan []byte, func())
+	SubscribeStreamAnnexB(streamID string) (<-chan domain.AnnexBFrame, func())
 }
 
 

@@ -129,6 +129,19 @@ func (s *StreamService) RegisterStreamLocal(ctx context.Context, stream *domain.
 		s.RecordLog(domain.LogLevelError, "storage", fmt.Sprintf("Failed to save stream '%s': %v", stream.StreamID, err), nil)
 		return err
 	}
+	if subURL := strings.TrimSpace(stream.SubstreamURL); subURL != "" && !strings.HasSuffix(stream.StreamID, "_sub") {
+		subStream := &domain.Stream{
+			TenantID:   stream.TenantID,
+			StreamID:   stream.StreamID + "_sub",
+			SourceURL:  subURL,
+			Codec:      stream.Codec,
+			Resolution: "640x360",
+			IngestFPS:  stream.IngestFPS,
+			Status:     "idle",
+			CreatedAt:  stream.CreatedAt,
+		}
+		_ = s.repo.Save(ctx, subStream)
+	}
 	s.RecordLog(domain.LogLevelInfo, "stream", fmt.Sprintf("Stream '%s' registered in on-demand standby (Codec: %s, Ingest FPS: %.1f)", stream.StreamID, stream.Codec, stream.IngestFPS), nil)
 	return nil
 }
@@ -154,11 +167,64 @@ func (s *StreamService) GetStream(ctx context.Context, streamID string) (*domain
 	if streamID == "" {
 		return nil, domain.ErrInvalidStream
 	}
-	return s.repo.FindByID(ctx, streamID)
+	st, err := s.repo.FindByID(ctx, streamID)
+	if err != nil {
+		return nil, err
+	}
+	return s.enrichStreamLiveState(ctx, st), nil
 }
 
 func (s *StreamService) ListStreams(ctx context.Context, searchQuery, tenantFilter, sortBy string, page, limit int) ([]*domain.Stream, int, error) {
-	return s.repo.ListFiltered(ctx, searchQuery, tenantFilter, sortBy, page, limit)
+	raw, _, err := s.repo.ListFiltered(ctx, searchQuery, tenantFilter, sortBy, 1, 1000)
+	if err != nil {
+		return nil, 0, err
+	}
+	var primary []*domain.Stream
+	for _, st := range raw {
+		if strings.HasSuffix(st.StreamID, "_sub") {
+			continue
+		}
+		primary = append(primary, s.enrichStreamLiveState(ctx, st))
+	}
+	total := len(primary)
+	if page < 1 {
+		page = 1
+	}
+	if limit <= 0 {
+		limit = 50
+	}
+	start := (page - 1) * limit
+	if start >= total {
+		return []*domain.Stream{}, total, nil
+	}
+	end := start + limit
+	if end > total {
+		end = total
+	}
+	return primary[start:end], total, nil
+}
+
+func (s *StreamService) enrichStreamLiveState(ctx context.Context, st *domain.Stream) *domain.Stream {
+	if st == nil || s.ingestor == nil {
+		return st
+	}
+	cp := *st
+	if stat, err := s.ingestor.GetIngestStats(ctx, st.StreamID); err == nil && stat != nil {
+		if stat.Status != "" {
+			cp.Status = stat.Status
+		}
+		if stat.IngestFPS > 0 {
+			cp.IngestFPS = stat.IngestFPS
+		}
+		if stat.BitrateKbps > 0 {
+			cp.NetworkKbps = stat.BitrateKbps
+		}
+		if stat.DetectedCodec != "" && !strings.EqualFold(cp.Codec, stat.DetectedCodec) {
+			cp.Codec = stat.DetectedCodec
+			st.Codec = stat.DetectedCodec
+		}
+	}
+	return &cp
 }
 
 func (s *StreamService) DeleteStream(ctx context.Context, streamID string) error {
@@ -178,6 +244,10 @@ func (s *StreamService) DeleteStreamLocal(ctx context.Context, streamID string) 
 	}
 	if s.ingestor != nil {
 		_ = s.ingestor.StopIngest(ctx, streamID)
+		if !strings.HasSuffix(streamID, "_sub") {
+			_ = s.ingestor.StopIngest(ctx, streamID+"_sub")
+			_ = s.repo.Delete(ctx, streamID+"_sub")
+		}
 	}
 	cleanBase := filepath.Base(streamID)
 	_ = os.Remove(filepath.Join("samples", fmt.Sprintf("%s.jpg", cleanBase)))

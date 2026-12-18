@@ -1,0 +1,54 @@
+<Application xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             x:Class="HydraDesktop.UI.App"
+             RequestedThemeVariant="Dark">
+  <Application.Resources>
+    <SolidColorBrush x:Key="BgMainBrush">#07080c</SolidColorBrush>
+    <SolidColorBrush x:Key="BgSurfaceBrush">#0e1117</SolidColorBrush>
+    <SolidColorBrush x:Key="AccentBrush">#ff5e3a</SolidColorBrush>
+    <SolidColorBrush x:Key="BorderBrushSubtle">#262a34</SolidColorBrush>
+    <SolidColorBrush x:Key="TextMainBrush">#ffffff</SolidColorBrush>
+    <SolidColorBrush x:Key="TextMutedBrush">#8b94a0</SolidColorBrush>
+  </Application.Resources>
+
+  <Application.Styles>
+    <FluentTheme />
+    <Style Selector="Window">
+      <Setter Property="Background" Value="{StaticResource BgMainBrush}" />
+      <Setter Property="Foreground" Value="{StaticResource TextMainBrush}" />
+      <Setter Property="FontSize" Value="13" />
+    </Style>
+    <Style Selector="Border.card">
+      <Setter Property="Background" Value="{StaticResource BgSurfaceBrush}" />
+      <Setter Property="BorderBrush" Value="{StaticResource BorderBrushSubtle}" />
+      <Setter Property="BorderThickness" Value="1" />
+      <Setter Property="CornerRadius" Value="4" />
+      <Setter Property="Padding" Value="14" />
+      <Setter Property="ClipToBounds" Value="True" />
+    </Style>
+    <Style Selector="TextBox">
+      <Setter Property="Background" Value="{StaticResource BgMainBrush}" />
+      <Setter Property="Foreground" Value="{StaticResource TextMainBrush}" />
+      <Setter Property="BorderBrush" Value="{StaticResource BorderBrushSubtle}" />
+      <Setter Property="BorderThickness" Value="1" />
+      <Setter Property="CornerRadius" Value="3" />
+      <Setter Property="Height" Value="32" />
+    </Style>
+    <Style Selector="Button.primary">
+      <Setter Property="Background" Value="{StaticResource AccentBrush}" />
+      <Setter Property="Foreground" Value="{StaticResource TextMainBrush}" />
+      <Setter Property="BorderBrush" Value="{StaticResource AccentBrush}" />
+      <Setter Property="FontWeight" Value="SemiBold" />
+      <Setter Property="Height" Value="32" />
+      <Setter Property="Padding" Value="14,0" />
+    </Style>
+    <Style Selector="Button.ghost">
+      <Setter Property="Background" Value="{StaticResource BgMainBrush}" />
+      <Setter Property="Foreground" Value="{StaticResource TextMainBrush}" />
+      <Setter Property="BorderBrush" Value="{StaticResource BorderBrushSubtle}" />
+      <Setter Property="BorderThickness" Value="1" />
+      <Setter Property="Height" Value="32" />
+      <Setter Property="Padding" Value="12,0" />
+    </Style>
+  </Application.Styles>
+</Application>

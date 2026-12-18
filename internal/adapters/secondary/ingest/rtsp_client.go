@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"hydrastream/internal/adapters/secondary/shm"
+	"hydrastream/internal/domain"
 )
 
 func (r *RTSPIngestor) connectAndDemuxRTSP(ctx context.Context, sess *ingestSession) error {
@@ -64,13 +65,17 @@ func (r *RTSPIngestor) connectAndDemuxRTSP(ctx context.Context, sess *ingestSess
 		return fmt.Errorf("dial TCP %s failed: %w", host, err)
 	}
 	defer conn.Close()
+	if tcpConn, ok := conn.(*net.TCPConn); ok {
+		_ = tcpConn.SetNoDelay(true)
+		_ = tcpConn.SetReadBuffer(1024 * 1024)
+	}
 	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
 
 	sess.mu.Lock()
 	sess.conn = conn
 	sess.mu.Unlock()
 
-	br := bufio.NewReaderSize(conn, 65536)
+	br := bufio.NewReaderSize(conn, 256*1024)
 	cseq := 1
 	var wwwAuthChallenge string
 
@@ -236,6 +241,10 @@ func (r *RTSPIngestor) connectAndDemuxRTSP(ctx context.Context, sess *ingestSess
 		sdpCodec = "h265"
 	}
 	assembler := NewRTPAnnexBAssembler(sdpCodec)
+	assembler.SeedFromSDP(string(descBody))
+	if r.auHub != nil {
+		defer r.auHub.clear(sess.streamID)
+	}
 	var lastSeq uint16
 	hasSeq := false
 	lastKeepalive := time.Now()
@@ -298,10 +307,18 @@ func (r *RTSPIngestor) connectAndDemuxRTSP(ctx context.Context, sess *ingestSess
 					lastSeq = seq
 					hasSeq = true
 
-					if au, isKey, complete := assembler.PushRTP(buf[:payloadLen]); complete {
+					if au, isKey, mediaTSUs, complete := assembler.PushRTPWithTS(buf[:payloadLen]); complete {
 						atomic.AddUint64(&sess.framesTotal, 1)
+						if r.auHub != nil && len(au) > 0 {
+							r.auHub.publish(sess.streamID, domain.AnnexBFrame{
+								Data:        au,
+								TimestampUs: mediaTSUs,
+								IsKeyframe:  isKey,
+								Codec:       sdpCodec,
+							})
+						}
 						if shmWriter != nil && len(au) > 0 {
-							_ = shmWriter.WriteFrame(uint64(time.Now().UnixMicro()), isKey, au)
+							_ = shmWriter.WriteFrame(mediaTSUs, isKey, au)
 						}
 					} else if (buf[1] & 0x80) != 0 {
 						atomic.AddUint64(&sess.framesTotal, 1)

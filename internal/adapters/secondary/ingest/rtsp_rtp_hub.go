@@ -41,7 +41,7 @@ func (r *RTSPIngestor) SubscribeRTP(streamID string) (<-chan []byte, func()) {
 		close(ch)
 		return ch, func() {}
 	}
-	ch := make(chan []byte, 128)
+	ch := make(chan []byte, 2048)
 	r.hub.mu.Lock()
 	if r.hub.subs[streamID] == nil {
 		r.hub.subs[streamID] = make(map[chan []byte]struct{})

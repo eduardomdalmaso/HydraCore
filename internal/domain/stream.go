@@ -42,6 +42,7 @@ type Stream struct {
 type IngestStats struct {
 	StreamID           string    `json:"stream_id"`
 	Status             string    `json:"status"` // "connecting", "streaming", "reconnecting", "stopped"
+	DetectedCodec      string    `json:"detected_codec,omitempty"`
 	IngestFPS          float64   `json:"ingest_fps"`
 	DecodeFPS          float64   `json:"decode_fps"`
 	BitrateKbps        float64   `json:"bitrate_kbps"`

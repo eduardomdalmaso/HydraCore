@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"runtime"
+	"strings"
 	"time"
 
 	"hydrastream/internal/adapters/secondary/gpu"
@@ -14,7 +15,7 @@ import (
 )
 
 func (s *StreamService) GetHealth(ctx context.Context) (*domain.SystemHealth, error) {
-	streams, total, _ := s.repo.ListFiltered(ctx, "", "", "", 1, 500)
+	streams, _, _ := s.ListStreams(ctx, "", "", "", 1, 500)
 	uptime := s.repo.UptimeSeconds(ctx)
 
 	onlineCount := 0
@@ -24,15 +25,17 @@ func (s *StreamService) GetHealth(ctx context.Context) (*domain.SystemHealth, er
 	var totalBandwidth float64
 
 	for _, st := range streams {
-		if st.Status == "online" || st.Status == "ONLINE" {
+		switch strings.ToLower(st.Status) {
+		case "online", "streaming", "idle", "connecting":
 			onlineCount++
-		} else {
+		default:
 			offlineCount++
 		}
-		totalConsumers += len(st.Consumers)
+		totalConsumers += len(st.Consumers) + s.ActiveConsumerCount(st.StreamID)
 		totalFPS += st.IngestFPS
 		totalBandwidth += st.NetworkKbps
 	}
+	total := len(streams)
 
 	hw := gpu.DetectHardware()
 	gpuStatus := "CPU_FALLBACK (No GPU)"

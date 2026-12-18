@@ -1,0 +1,23 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             x:Class="HydraDesktop.UI.Views.LoginView">
+  <Grid>
+    <Border Classes="card" Width="380" HorizontalAlignment="Center" VerticalAlignment="Center">
+      <StackPanel Spacing="10">
+        <TextBlock Text="HYDRA DESKTOP // ACESSO" FontSize="15" FontWeight="Bold" />
+        <TextBlock Text="AUTENTICACAO DO OPERADOR" Foreground="{StaticResource TextMutedBrush}"
+                   FontFamily="JetBrains Mono, Consolas, monospace" FontSize="11" />
+        <TextBlock Text="USUARIO" Foreground="{StaticResource TextMutedBrush}"
+                   FontFamily="JetBrains Mono, Consolas, monospace" FontSize="11" Margin="0,6,0,0" />
+        <TextBox x:Name="UserInput" Text="admin" FontFamily="JetBrains Mono, Consolas, monospace" />
+        <TextBlock Text="SENHA" Foreground="{StaticResource TextMutedBrush}"
+                   FontFamily="JetBrains Mono, Consolas, monospace" FontSize="11" />
+        <TextBox x:Name="PassInput" Text="admin" PasswordChar="•" FontFamily="JetBrains Mono, Consolas, monospace" />
+        <Button x:Name="LoginBtn" Classes="primary" Content="ENTRAR" HorizontalAlignment="Stretch"
+                HorizontalContentAlignment="Center" Margin="0,8,0,0" Click="OnLoginClick" />
+        <TextBlock x:Name="ErrorLabel" Foreground="{StaticResource AccentBrush}"
+                   FontFamily="JetBrains Mono, Consolas, monospace" FontSize="11" TextTrimming="CharacterEllipsis" />
+      </StackPanel>
+    </Border>
+  </Grid>
+</UserControl>

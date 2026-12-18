@@ -38,6 +38,7 @@ O **HydraStream** atua como um multiplexador de vídeo Headless centralizado e m
 - **Integração Direta com Ultralytics & OpenCV:** Entrega matrizes prontas (`numpy.ndarray` / `cv::Mat`) diretamente para o Ultralytics YOLO (`model.predict(frame)`) ou OpenCV, eliminando o `cv2.VideoCapture`.
 - **FPS Governor Inteligente por Consumidor:** Permite que cada analítico registre seu FPS alvo (ex: Analítico A @ 2 FPS, Tracker @ 15 FPS), descartando frames sem custo de CPU.
 - **Detecção Automática de Hardware e Topologia:** Lê em tempo real os núcleos de CPU da máquina, VRAM da GPU NVIDIA e se adapta de ambiente standalone local para cluster Kubernetes.
+- **Broker NATS JetStream Embutido In-Process (:4222):** Inicia automaticamente o servidor oficial NATS v2 + JetStream (`HYDRA_EVENTS`, `HYDRA_RECORDINGS`) dentro do próprio binário Go do Master quando não há broker externo ativo, garantindo deploy em binário único e pareamento zero-touch com Recording Servers.
 
 ---
 

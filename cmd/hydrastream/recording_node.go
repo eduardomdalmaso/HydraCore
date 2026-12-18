@@ -40,6 +40,42 @@ func resolveInitialNATSURL(clusterRole domain.NodeRole) (string, bool) {
 	return "nats://localhost:4222", false
 }
 
+func connectOrStartEmbeddedJetStream(
+	clusterRole domain.NodeRole,
+	natsURL string,
+) (*natsAdapter.StreamNATSPublisher, *natsAdapter.EmbeddedJetStreamServer) {
+	if natsURL == "" {
+		return nil, nil
+	}
+	pub, err := natsAdapter.NewStreamNATSPublisher(natsURL)
+	if err == nil {
+		return pub, nil
+	}
+
+	// Auto-boot embedded NATS v2 + JetStream in-process on Master when targeting local endpoint
+	if clusterRole == domain.NodeRoleMaster && !strings.EqualFold(strings.TrimSpace(os.Getenv("EMBEDDED_NATS")), "false") {
+		if isLocal, port := natsAdapter.IsLocalNATSEndpoint(natsURL); isLocal {
+			jsDir := strings.TrimSpace(os.Getenv("NATS_JETSTREAM_DIR"))
+			if jsDir == "" {
+				jsDir = filepath.Join("storage", "nats-jetstream")
+			}
+			srv, errSrv := natsAdapter.StartEmbeddedJetStream("0.0.0.0", port, jsDir)
+			if errSrv == nil {
+				log.Printf("🚀 [HydraStream] Embedded NATS JetStream Broker active on nats://0.0.0.0:%d (StoreDir=%s)\n", port, jsDir)
+				if pub2, err2 := natsAdapter.NewStreamNATSPublisher(srv.LocalClientURL()); err2 == nil {
+					return pub2, srv
+				}
+				srv.Close()
+			} else {
+				log.Printf("⚠️ [HydraStream] Embedded NATS JetStream failed to bind :%d: %v\n", port, errSrv)
+			}
+		}
+	}
+
+	log.Printf("⚠️ [HydraStream] NATS Event Mesh (%s) not reachable: %v (auto-discovery/standalone active)\n", natsURL, err)
+	return nil, nil
+}
+
 func loadSavedPairNATS() string {
 	dir := strings.TrimSpace(os.Getenv("CLOUD_FAILOVER_SPOOL_DIR"))
 	if dir == "" {

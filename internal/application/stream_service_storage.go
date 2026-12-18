@@ -25,6 +25,16 @@ func (s *StreamService) SubscribeStreamRTP(streamID string) (<-chan []byte, func
 	return ch, func() {}
 }
 
+// SubscribeStreamAnnexB exposes complete Annex-B access units with cached GOP replay and 90kHz RTP timestamps.
+func (s *StreamService) SubscribeStreamAnnexB(streamID string) (<-chan domain.AnnexBFrame, func()) {
+	if src, ok := s.ingestor.(ports.AnnexBStreamSource); ok && src != nil {
+		return src.SubscribeAnnexB(streamID)
+	}
+	ch := make(chan domain.AnnexBFrame)
+	close(ch)
+	return ch, func() {}
+}
+
 // SetArchiveManager attaches an initialized Recording Server ArchiveManager to StreamService.
 func (s *StreamService) SetArchiveManager(mgr *storagepool.ArchiveManager) {
 	s.mu.Lock()
