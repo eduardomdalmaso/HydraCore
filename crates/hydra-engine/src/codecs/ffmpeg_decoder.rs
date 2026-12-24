@@ -6,10 +6,11 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::{TryRecvError, TrySendError};
 
+use crate::codecs::ffmpeg_budget::{query_mem_available_mb, SoftwareBudget};
 use crate::codecs::ffmpeg_child::RunningChild;
 use crate::codecs::ffmpeg_policy::{
-    find_ffmpeg_bin, query_gpu_free_vram_mb, resolve_backend_with_budget, BackendSelection,
-    CuvidBudget, CuvidSessionLease, DecoderBackendPolicy,
+    find_ffmpeg_bin, query_gpu_free_vram_mb, resolve_backend_with_budgets, BackendSelection,
+    CuvidBudget, DecoderBackendPolicy, DecoderLease,
 };
 use crate::codecs::ffmpeg_timestamp::TimestampTracker;
 use crate::codecs::{
@@ -25,7 +26,7 @@ pub struct FfmpegDecoder {
     ffmpeg_bin: String,
     policy: DecoderBackendPolicy,
     selection: Option<BackendSelection>,
-    cuvid_lease: Option<CuvidSessionLease>,
+    budget_lease: Option<DecoderLease>,
     config: Option<DecoderConfig>,
     proc: Option<RunningChild>,
     stamps: TimestampTracker,
@@ -51,7 +52,7 @@ impl FfmpegDecoder {
             ffmpeg_bin,
             policy,
             selection: None,
-            cuvid_lease: None,
+            budget_lease: None,
             config: None,
             proc: None,
             stamps: TimestampTracker::default(),
@@ -214,14 +215,12 @@ impl CodecAdapter for FfmpegDecoder {
             return Err(CodecError::InvalidBitstream("frame size out of bounds".into()));
         }
 
-        // Release any previous CUVID lease before requesting a new one on reconfigure.
-        self.cuvid_lease = None;
-        let (selection, lease) = resolve_backend_with_budget(
-            self.policy,
-            cfg.codec,
-            &self.ffmpeg_bin,
-            CuvidBudget::default(),
-            query_gpu_free_vram_mb(),
+        // Release any previous budget lease before requesting a new one on reconfigure.
+        self.budget_lease = None;
+        let (selection, lease) = resolve_backend_with_budgets(
+            self.policy, cfg.codec, &self.ffmpeg_bin,
+            CuvidBudget::default(), query_gpu_free_vram_mb(),
+            SoftwareBudget::default(), query_mem_available_mb(),
         )?;
         if let Some(mut old) = self.proc.take() {
             old.shutdown();
@@ -231,7 +230,7 @@ impl CodecAdapter for FfmpegDecoder {
         self.stride = stride;
         self.frame_bytes = frame_bytes;
         self.selection = Some(selection);
-        self.cuvid_lease = lease;
+        self.budget_lease = lease;
         self.config = Some(cfg.clone());
         self.awaiting_keyframe = true;
         self.sent_extradata = false;

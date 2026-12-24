@@ -5,6 +5,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use hydra_engine::codecs::ffmpeg_decoder::FfmpegDecoder;
+use hydra_engine::codecs::ffmpeg_budget::{
+    acquire_software_budget, active_software_sessions, parse_mem_available_mb, SoftwareBudget,
+};
 use hydra_engine::codecs::ffmpeg_policy::{
     active_cuvid_sessions, resolve_backend_with_budget, CuvidBudget, DecoderBackendPolicy,
 };
@@ -141,6 +144,32 @@ fn test_ffmpeg_cuvid_budget_and_vram_fallback() {
         drop(l1);
         assert_eq!(active_cuvid_sessions(), before);
     }
+}
+
+#[test]
+fn test_ffmpeg_software_budget_memavailable_and_cap() {
+    let sample = "MemTotal:       32768000 kB\nMemFree:          102400 kB\nMemAvailable:   4194304 kB\n";
+    assert_eq!(parse_mem_available_mb(sample), Some(4096));
+    assert_eq!(parse_mem_available_mb("MemFree: 102400 kB\n"), None);
+
+    let before = active_software_sessions();
+    let low_ram = SoftwareBudget {
+        max_sessions: before + 2,
+        min_available_ram_mb: 2048,
+    };
+    let err = acquire_software_budget(low_ram, Some(512)).unwrap_err();
+    assert!(err.to_string().contains("MemAvailable"), "unexpected err: {}", err);
+
+    let tight = SoftwareBudget {
+        max_sessions: before + 1,
+        min_available_ram_mb: 1024,
+    };
+    let l1 = acquire_software_budget(tight, Some(4096)).unwrap();
+    assert_eq!(active_software_sessions(), before + 1);
+    let err2 = acquire_software_budget(tight, Some(4096)).unwrap_err();
+    assert!(err2.to_string().contains("software decoder budget"), "unexpected err: {}", err2);
+    drop(l1);
+    assert_eq!(active_software_sessions(), before);
 }
 
 #[test]

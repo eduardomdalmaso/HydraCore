@@ -5,6 +5,9 @@ use std::env;
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use crate::codecs::ffmpeg_budget::{
+    acquire_software_budget, query_mem_available_mb, SoftwareBudget, SoftwareSessionLease,
+};
 use crate::codecs::{CodecError, DecoderBackendKind};
 use crate::media::types::CodecKind;
 use crate::transcode::detect_nvidia_gpu;
@@ -137,8 +140,15 @@ pub fn ffmpeg_has_decoder(ffmpeg_bin: &str, decoder_name: &str) -> bool {
     }
 }
 
-/// Resolves the concrete FFmpeg decoder backend honoring strict vs auto fallback policy
-/// and CUVID session/VRAM budget (RAII lease returned when CUVID is selected).
+/// RAII lease returned by `resolve_backend_with_budget` for either backend.
+#[derive(Debug)]
+pub enum DecoderLease {
+    Cuvid(CuvidSessionLease),
+    Software(SoftwareSessionLease),
+}
+
+/// Resolves the concrete FFmpeg decoder backend honoring strict vs auto fallback policy,
+/// CUVID session/VRAM budget, and software decoder session/`MemAvailable` budget.
 pub fn resolve_backend_with_budget(
     policy: DecoderBackendPolicy,
     codec: CodecKind,
@@ -146,16 +156,49 @@ pub fn resolve_backend_with_budget(
     budget: CuvidBudget,
     free_vram_mb: Option<u64>,
 ) -> Result<(BackendSelection, Option<CuvidSessionLease>), CodecError> {
+    let (sel, lease) = resolve_backend_with_budgets(
+        policy,
+        codec,
+        ffmpeg_bin,
+        budget,
+        free_vram_mb,
+        SoftwareBudget::default(),
+        query_mem_available_mb(),
+    )?;
+    let cuvid_lease = match lease {
+        Some(DecoderLease::Cuvid(l)) => Some(l),
+        Some(DecoderLease::Software(l)) => {
+            drop(l);
+            None
+        }
+        None => None,
+    };
+    Ok((sel, cuvid_lease))
+}
+
+/// Resolves backend enforcing both CUVID and Software RAII admission budgets.
+pub fn resolve_backend_with_budgets(
+    policy: DecoderBackendPolicy,
+    codec: CodecKind,
+    ffmpeg_bin: &str,
+    cuvid_budget: CuvidBudget,
+    free_vram_mb: Option<u64>,
+    sw_budget: SoftwareBudget,
+    available_ram_mb: Option<u64>,
+) -> Result<(BackendSelection, Option<DecoderLease>), CodecError> {
     let sw_name = software_name_for_codec(codec)?;
     match policy {
-        DecoderBackendPolicy::Software => Ok((
-            BackendSelection {
-                kind: DecoderBackendKind::FfmpegSoftware,
-                decoder_name: sw_name,
-                fallback_reason: None,
-            },
-            None,
-        )),
+        DecoderBackendPolicy::Software => {
+            let sw_lease = acquire_software_budget(sw_budget, available_ram_mb)?;
+            Ok((
+                BackendSelection {
+                    kind: DecoderBackendKind::FfmpegSoftware,
+                    decoder_name: sw_name,
+                    fallback_reason: None,
+                },
+                Some(DecoderLease::Software(sw_lease)),
+            ))
+        }
         DecoderBackendPolicy::Cuvid => {
             let cuvid_name = cuvid_name_for_codec(codec)?;
             if detect_nvidia_gpu().is_none() {
@@ -169,7 +212,7 @@ pub fn resolve_backend_with_budget(
                     cuvid_name
                 )));
             }
-            let lease = try_acquire_cuvid_lease(usize::MAX);
+            let lease = try_acquire_cuvid_lease(usize::MAX).map(DecoderLease::Cuvid);
             Ok((
                 BackendSelection {
                     kind: DecoderBackendKind::FfmpegCuvid,
@@ -181,63 +224,43 @@ pub fn resolve_backend_with_budget(
         }
         DecoderBackendPolicy::Auto => {
             let cuvid_name = cuvid_name_for_codec(codec)?;
-            if detect_nvidia_gpu().is_none() {
-                return Ok((
-                    BackendSelection {
-                        kind: DecoderBackendKind::FfmpegSoftware,
-                        decoder_name: sw_name,
-                        fallback_reason: Some("no NVIDIA GPU detected".into()),
-                    },
-                    None,
-                ));
-            }
-            if !ffmpeg_has_decoder(ffmpeg_bin, cuvid_name) {
-                return Ok((
-                    BackendSelection {
-                        kind: DecoderBackendKind::FfmpegSoftware,
-                        decoder_name: sw_name,
-                        fallback_reason: Some(format!("FFmpeg decoder '{}' not built in", cuvid_name)),
-                    },
-                    None,
-                ));
-            }
-            if let Some(free_mb) = free_vram_mb {
-                if free_mb < budget.min_free_vram_mb {
-                    return Ok((
-                        BackendSelection {
-                            kind: DecoderBackendKind::FfmpegSoftware,
-                            decoder_name: sw_name,
-                            fallback_reason: Some(format!(
-                                "insufficient free VRAM ({} MB < {} MB budget)",
-                                free_mb, budget.min_free_vram_mb
-                            )),
-                        },
-                        None,
-                    ));
+            let fallback_reason = if detect_nvidia_gpu().is_none() {
+                Some("no NVIDIA GPU detected".to_string())
+            } else if !ffmpeg_has_decoder(ffmpeg_bin, cuvid_name) {
+                Some(format!("FFmpeg decoder '{}' not built in", cuvid_name))
+            } else if let Some(free_mb) = free_vram_mb.filter(|&m| m < cuvid_budget.min_free_vram_mb) {
+                Some(format!(
+                    "insufficient free VRAM ({} MB < {} MB budget)",
+                    free_mb, cuvid_budget.min_free_vram_mb
+                ))
+            } else {
+                match try_acquire_cuvid_lease(cuvid_budget.max_sessions) {
+                    Some(lease) => {
+                        return Ok((
+                            BackendSelection {
+                                kind: DecoderBackendKind::FfmpegCuvid,
+                                decoder_name: cuvid_name,
+                                fallback_reason: None,
+                            },
+                            Some(DecoderLease::Cuvid(lease)),
+                        ));
+                    }
+                    None => Some(format!(
+                        "CUVID session budget reached ({} active / {} max)",
+                        active_cuvid_sessions(),
+                        cuvid_budget.max_sessions
+                    )),
                 }
-            }
-            match try_acquire_cuvid_lease(budget.max_sessions) {
-                Some(lease) => Ok((
-                    BackendSelection {
-                        kind: DecoderBackendKind::FfmpegCuvid,
-                        decoder_name: cuvid_name,
-                        fallback_reason: None,
-                    },
-                    Some(lease),
-                )),
-                None => Ok((
-                    BackendSelection {
-                        kind: DecoderBackendKind::FfmpegSoftware,
-                        decoder_name: sw_name,
-                        fallback_reason: Some(format!(
-                            "CUVID session budget reached ({} active / {} max)",
-                            active_cuvid_sessions(),
-                            budget.max_sessions
-                        )),
-                    },
-                    None,
-                )),
-            }
+            };
+            let sw_lease = acquire_software_budget(sw_budget, available_ram_mb)?;
+            Ok((
+                BackendSelection {
+                    kind: DecoderBackendKind::FfmpegSoftware,
+                    decoder_name: sw_name,
+                    fallback_reason,
+                },
+                Some(DecoderLease::Software(sw_lease)),
+            ))
         }
     }
 }

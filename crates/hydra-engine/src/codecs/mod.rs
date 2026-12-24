@@ -3,6 +3,7 @@
 //! - `BitstreamNormalizer`: protocol-independent normalization (Annex-B / AVCC -> canonical Annex-B CompressedPacket).
 
 mod ffmpeg_child;
+pub mod ffmpeg_budget;
 pub mod ffmpeg_decoder;
 pub mod ffmpeg_policy;
 pub mod ffmpeg_stderr;
