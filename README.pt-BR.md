@@ -1,323 +1,355 @@
-# HydraStream
+# HydraCore
 
-> **Pipeline de alta performance e consumo zero de CPU para decodificação e distribuição de frames de câmeras para visão computacional e Triton analytics em Go & Rust.**
+> **Motor split-plane de alta performance para ingestão de mídia, fan-out 1:N e decode compartilhado sob demanda em Go & Rust — com SHM v2 zero-copy para visão computacional.**
 
 [**English**](README.md) | [**Português do Brasil**]
 
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Go](https://img.shields.io/badge/Go-1.23+-00ADD8?logo=go&logoColor=white)](https://go.dev/)
 [![Rust](https://img.shields.io/badge/Rust-1.80+-000000?logo=rust&logoColor=white)](https://www.rust-lang.org/)
-[![NVIDIA GPU](https://img.shields.io/badge/NVIDIA-NVENC%20%7C%20CUDA-76B900?logo=nvidia&logoColor=white)](https://developer.nvidia.com/)
-[![Motor WSP Rust](https://img.shields.io/badge/Motor%20WSP-Rust%20%7C%20Tokio-orange)](crates/hydra-engine)
+[![NVIDIA GPU](https://img.shields.io/badge/NVIDIA-NVDEC%20%7C%20NVENC%20%7C%20CUDA-76B900?logo=nvidia&logoColor=white)](https://developer.nvidia.com/)
+[![Engine](https://img.shields.io/badge/Data%20Plane-hydra--engine%20%7C%20Tokio-orange)](crates/hydra-engine)
+
+> **Alvo atual de validação:** Linux `x86_64` + NVIDIA GeForce RTX 5090 (32 GB VRAM).
+> **Nome legado:** Originalmente desenvolvido como *HydraStream* — o Control Plane em Go e o pacote Python (`hydrastream`) preservam esse nome por compatibilidade enquanto a plataforma split-plane é organizada como **HydraCore**.
 
 ---
 
 ## O Problema
 
-Em sistemas de visão computacional em grande escala, rodar múltiplos analíticos sobre o mesmo fluxo de câmeras gera três grandes gargalos de desempenho:
+Em pipelines escaláveis de VMS e visão computacional, conectar múltiplos consumidores analíticos diretamente às câmeras gera três gargalos clássicos:
 
-1. **Decodificação Redundante no OpenCV:** Cada script ou container decodifica o stream H.264/H.265 do zero usando OpenCV/FFmpeg, saturando a CPU do servidor.
-2. **Re-Conexões Repetidas no MediaMTX:** Múltiplos consumidores abrem conexões RTSP/WebRTC redundantes contra a mesma câmera, sobrecarregando a rede.
-3. **Falta de Controle de Cadência (Sem FPS Control):** Analíticos (ex: LPR, reconhecimento facial, detecção de intrusão) tentam processar frames no FPS total da câmera (30 FPS) quando precisam de apenas 2 a 5 FPS, desperdiçando 90% da capacidade computacional.
-
----
-
-## A Solução
-
-O **HydraStream** atua como um multiplexador de vídeo Headless centralizado e motor de gestão de pipeline no servidor (*um único feed de câmera alimentando múltiplos analíticos com cadências controladas*):
-
-- **Gestão Passiva Puramente no Servidor:** O HydraStream **jamais altera ou manipula a câmera IP ou o encoder de origem** (ele não altera o FPS da câmera, nem resolução ou bitrate da fonte). O stream de origem permanece 100% intocado. Toda a amostragem de frames, seleção de matrizes e telemetria ocorrem exclusivamente do lado do servidor em memória.
-- **Engine Headless Orientada a API:** O HydraStream expõe uma API REST limpa (`POST /api/v1/streams`) projetada para ser controlada por plataformas terceiras, VMSs ou portais de clientes.
-- **Arquitetura Dual-Engine Modular:**
-  - **Módulo CPU:** Usa Go/Rust + FFmpeg para alta taxa de processamento em nós puramente CPU.
-  - **Módulo GPU (NVIDIA):** Usa NVDEC + CUDA IPC + NVIDIA Triton Inference Server para aceleração por hardware e passagem de tensores zero-copy na VRAM da GPU (com detecção dinâmica da RTX 5090/4090/A100).
-- **Canal Único de Ingestão & Auto-Descoberta ONVIF:** Conecta ao stream RTSP **1 única vez** via RFC 2326 TCP demuxing. O probe RTSP inteligente varre automaticamente as portas ONVIF para descobrir credenciais, perfis e mapear o Substream nativo da câmera.
-- **Ingestão Nativa RTMP Push em Rust (:1935):** Servidor RTMP assíncrono integrado diretamente ao `hydra-engine`. Uma aplicação externa (OBS Studio, drone, encoder de hardware) solicita o endpoint `POST /api/v1/streams/publish`, recebe a URL RTMP e o fluxo é imediatamente demuxado para NALUs Annex-B gravados direto no `/dev/shm` e distribuídos 1:N sem overhead.
-- **Motor de Mídia Nativo em Rust (WSP :8085):** Substitui dependências externas de servidores RTSP (como MediaMTX) por um servidor WebSocket binário de alta cadência (`hydra-engine`), entregando NALUs Annex-B diretamente ao W3C WebCodecs no frontend do VMS com latência ultra-baixa (< 16ms).
-- **Transcodificação Dinâmica NVENC sob Demanda:** Fluxos de alta resolução H.265/HEVC são transcodificados dinamicamente para H.264 via hardware em qualquer GPU NVIDIA ativa (`hevc_cuvid` -> `h264_nvenc`) sem qualquer sobrecarga de CPU do servidor, com auto-desligamento inteligente quando os clientes desconectam.
-- **Integração Direta com Ultralytics & OpenCV:** Entrega matrizes prontas (`numpy.ndarray` / `cv::Mat`) diretamente para o Ultralytics YOLO (`model.predict(frame)`) ou OpenCV, eliminando o `cv2.VideoCapture`.
-- **FPS Governor Inteligente por Consumidor:** Permite que cada analítico registre seu FPS alvo (ex: Analítico A @ 2 FPS, Tracker @ 15 FPS), descartando frames sem custo de CPU.
-- **Detecção Automática de Hardware e Topologia:** Lê em tempo real os núcleos de CPU da máquina, VRAM da GPU NVIDIA e se adapta de ambiente standalone local para cluster Kubernetes.
-- **Broker NATS JetStream Embutido In-Process (:4222):** Inicia automaticamente o servidor oficial NATS v2 + JetStream (`HYDRA_EVENTS`, `HYDRA_RECORDINGS`) dentro do próprio binário Go do Master quando não há broker externo ativo, garantindo deploy em binário único e pareamento zero-touch com Recording Servers.
+1. **Decodificação Redundante:** Cada worker decodifica H.264/H.265 por conta própria via OpenCV/FFmpeg, saturando CPU e memória de GPU.
+2. **Conexões de Ingestão Duplicadas:** Vários consumidores abrem sessões RTSP repetidas contra câmeras ou relays, multiplicando banda e descritores de arquivo.
+3. **Taxa de Quadros Sem Controle:** Modelos que precisam apenas de 1–5 FPS acabam decodificando e processando 15–30 FPS, desperdiçando 80–90% da computação.
 
 ---
 
-## Arquitetura Geral
+## Arquitetura (Split-Plane)
+
+O **HydraCore** separa rigorosamente controle do hot path de mídia:
+
+- **Control Plane em Go (`HydraStream` `:8080`):** Ciclo de vida, API REST, autenticação, Swagger/OpenAPI, telemetria e controle IPC tipado via Unix Domain Sockets (`0600` + `SO_PEERCRED`). Sem decode ou FFmpeg no Go.
+- **Data Plane em Rust (`hydra-engine` `:8085` e `:1935`):**
+  - **Fan-out comprimido de ingestão única (`CompressedMediaHub`):** Uma conexão RTSP/TCP upstream alimenta N consumidores in-process via `Arc<[u8]>`, sem decode e com isolamento GOP-aware de consumidores lentos.
+  - **Decode compartilhado sob demanda (`HydraFrame`):** O decoder só é criado quando entra o primeiro consumidor decodificado e é compartilhado por todos os consumidores com o mesmo `(source_id, pixel_format, resolution)`, com encerramento automático após janela de ociosidade.
+  - **SHM v2 (`Pin/Refcount` + CAS Lock-Free):** Ring buffer POSIX de 8 slots alinhados a 64 bytes, máquina de estados `OPEN → CLOSING → CLOSED`, rastreamento de `generation` e `stream_epoch`, e descarte não-bloqueante no writer quando todos os slots estão pinados.
+  - **RTSP / RTMP Push & WSP Binário:** Servidor RTMP push nativo (`:1935`), WebSocket binário WSP (`:8085`) para WebCodecs e transcoding NVENC sob demanda.
+- **SDK Python Zero-Copy (`sdk/python/hydrastream/`):** `ShmV2Reader` apoiado por helper C11 CAS obrigatório e *fail-closed* (`_shm_atomic.so`, `__atomic_compare_exchange_n` com `ACQUIRE`/`RELEASE`). O leitor legado v1 (`SharedMemoryReader`) permanece temporariamente em depreciação.
 
 ```mermaid
 flowchart TD
-    subgraph Stream Ingress [Camada de Ingestão & Descoberta]
-        IPCam[Câmeras IP / RTSP ao Vivo]
+    subgraph Ingress [Ingestão]
+        IPCam[Câmeras IP / RTSP]
         RTMP_Pub[OBS / Drones / RTMP Push :1935]
-        ONVIF_Scan[Auto-Scan ONVIF Sondas Substream]
     end
 
-    subgraph Go Control Plane [Arquitetura Hexagonal Go :8080]
-        IngestAdapter[Adaptador RTSP / TCP Demuxer]
-        StreamService[Serviço de Aplicação & Telemetria Dinâmica]
-        RESTRouter[HTTP REST API /api/v1/streams /publish]
-        WebUI[Dashboard Web UI :8080]
+    subgraph GoControl [Control Plane Go :8080]
+        RESTRouter[API REST /api/v1 & Telemetria]
+        MediaClient[MediaEngineClient]
     end
 
-    subgraph Rust Data Plane [Motor hydra-engine :8085 & :1935]
-        RTMPServer[Servidor RTMP Push :1935 Zero-Copy]
-        WSPServer[Servidor WSP WebSocket Binário :8085]
-        NVENC_Pool[Transcoder Pool NVENC H.265->H.264]
-        SHM_Ring[Ring Buffer Lock-Free POSIX SHM /dev/shm]
-        Gov[Smart Microsecond FPS Governor]
-        FFI[Exportação Zero-Copy FFI C-ABI]
+    subgraph RustData [Data Plane Rust - hydra-engine]
+        RtspIngest[Ingestão RTSP/TCP + Telemetria Lock-Free]
+        Hub[CompressedMediaHub - 1:N Arc Zero-Copy]
+        FrameMgr[HydraFrame - Decoder Compartilhado]
+        ShmV2[Ring Buffer SHM v2 - Pin/Refcount + CAS]
+        WSPServer[Servidor WSP Binário :8085]
+        RTMPServer[Servidor RTMP Push :1935]
     end
 
-    IPCam -->|RFC 2326 Interleaved RTP| IngestAdapter
-    IPCam -.->|Auto-Probe ONVIF| ONVIF_Scan
-    RTMP_Pub -->|RTMP Handshake & Publish| RTMPServer
-    RTMPServer -->|AVCC->Annex-B Direto em Memória| SHM_Ring
-    RTMPServer -->|Broadcast Gateway| WSPServer
-    ONVIF_Scan --> StreamService
-    IngestAdapter --> StreamService
-    StreamService --> SHM_Ring
-    SHM_Ring --> WSPServer
-    SHM_Ring --> NVENC_Pool
-    SHM_Ring --> Gov
-    Gov --> FFI
-
-    subgraph Clients and Analytics [Consumidores WebCodecs e IA]
-        WSPServer -->|Protocolo WSP Binário @ WebCodecs| HydraVMS[HydraVMS / Web Player]
-        NVENC_Pool -->|WSP H.264 Transcodificado| WebBrowsers[Navegadores Legados]
-        FFI -->|Matriz NumPy Zero-Copy SHM @ 2 FPS| PythonYOLO[Ultralytics YOLOv8 / YOLOv11]
-        FFI -->|Matriz cv::Mat Zero-Copy SHM @ 5 FPS| OpenCV[Analíticos OpenCV / Python SDK]
-        FFI -->|Handle Tensor CUDA IPC @ 30 FPS| Triton[NVIDIA Triton Inference Server]
+    subgraph Consumers [Consumidores]
+        Web[Players WebCodecs / H.264 Legado]
+        PyV2[Python ShmV2Reader + _shm_atomic.so]
+        CV[Workers OpenCV / YOLO / Triton]
     end
+
+    IPCam -->|RFC 2326 TCP| RtspIngest
+    RTMP_Pub -->|RTMP Push| RTMPServer
+    MediaClient -->|UDS 0600 + SO_PEERCRED| RustData
+    RESTRouter --> MediaClient
+    RtspIngest --> Hub
+    RTMPServer --> Hub
+    Hub -->|Passthrough Comprimido| WSPServer
+    Hub -->|Sob Demanda| FrameMgr
+    FrameMgr --> ShmV2
+    WSPServer --> Web
+    ShmV2 -->|target_fps independente| PyV2
+    PyV2 --> CV
 ```
 
----
+### Garantias de Engenharia
 
-## Benchmarks de Performance (Hardware Físico Real)
-
-Medidos em tempo real em uma **NVIDIA GeForce RTX 5090 (32GB VRAM)** + **Processador Linux de 16 Núcleos** com **3 analíticos concorrentes** processando vídeo 1080p RGB:
-
-| Arquitetura do Pipeline | Throughput de Fan-Out | Latência (Δt) | Transferência de Memória | Ganho Real |
-| :--- | :--- | :--- | :--- | :--- |
-| **1. Tradicional (OpenCV VideoCapture)** | 1.281,3 FPS | 2,34 ms | Cópias de Host CPU | `1.0x (Referência)` |
-| **2. HydraStream Modo CPU (POSIX SHM)** | **5.775,9 FPS** | **0,52 ms** | **Zero-Copy RAM** | **4.5x Mais Rápido** |
-| **3. HydraStream Modo GPU (RTX 5090 CUDA)** | **18.512,2 FPS** | **0,16 ms** | **107,25 GB/s (VRAM Direta)** | **14.4x Mais Rápido** |
-
-> *Para rodar esta bateria comparativa na sua própria máquina:*
-> ```bash
-> make benchmark-compare
-> ```
+- **Higiene Estrita de Credenciais:** URLs e credenciais RTSP nunca são passadas via `argv` (`ps aux`), nunca aparecem em texto puro em logs e nunca vão ao Git. A lista local de câmeras e o banco SQLite de benchmarks ficam com permissão `0600` (gitignored).
+- **Atomics Fail-Closed (SHM v2):** `reader_v2.py` nunca faz fallback silencioso para leitura/escrita não-atômica em Python puro; se `_shm_atomic.so` não existir, falha explicitamente.
+- **Telemetria Lock-Free (`rtsp/ingest_metrics.rs`):** Rastreia gaps RTP via diferença modular `i16` (wrap `u16` e reset de SSRC), `rtp_packets_missing_estimate`, `incomplete_frames_dropped`, `depacketizer_errors`, `upstream_stalls`, `max_upstream_gap_ms`, `tcp_bytes_received` e ring limitado das últimas 16 épocas (`StreamEpoch`).
+- **Filas Limitadas / Sem `panic!` no Hot Path:** Backpressure isolado por consumidor com descarte GOP-aware e propagação explícita via `Result`/`Option`.
 
 ---
 
-## Benchmarks Reais: MediaMTX vs. HydraStream (Provas e Artefatos)
+## Benchmarks Validados em Câmeras Reais (`benchmarks/results.local.db`)
 
-Todos os logs brutos em CSV/JSON, gráficos e relatórios em PDF estão publicados em [`benchmark_results/`](benchmark_results/).
+Todos os benchmarks recentes são orquestrados por [`benchmarks/bench.py`](benchmarks/bench.py) e gravados no SQLite local (`benchmarks/results.local.db`, `chmod 0600`, gitignored). Nenhuma credencial, IP ou path real é registrado no banco ou neste README.
 
-### 1. Comparativo de Fan-Out 1-para-N: MediaMTX vs. HydraStream (`benchmark_fanout_v5.csv`)
+### Perfis de Teste (Genéricos, Redigidos)
 
-Escalonamento de consumidores concorrentes (1 → 50) em um fluxo de 15 FPS ([CSV bruto](docs/assets/benchmark_fanout_v5.csv) · [Relatório PDF](docs/assets/benchmark_fanout_v5.pdf)):
+| Alias | Codec e Perfil | Resolução | FPS Medido | Bitrate | GOP |
+| :--- | :--- | :---: | :---: | :---: | :---: |
+| **CAM 1** | H.264 Main | `2688×1520` | ~15,3 FPS | ~3,36 Mbps | 30 (~2,0s) |
+| **CAM 2** | HEVC Main | `2560×1440` | ~15,2 FPS | ~1,99 Mbps | 15 (~1,0s) |
+| **CAM 3** | H.264 High | `352×240` | ~7,2 FPS | ~53 kbps | 14 (~1,9s) |
+| **CAM 4** | H.264 Main | `960×1080` | ~30,2 FPS | ~1,07 Mbps | 60 (~2,0s) |
+| **CAM 5** | H.264 High (LAN local) | `1280×720` | ~14,7–15,0 FPS | ~571 kbps | 30 (~2,0s) |
 
-| Consumidores | CPU MediaMTX | CPU HydraStream | RAM MediaMTX | RAM HydraStream | Latência HydraStream (Média / P95) |
+### Etapa B — Estabilidade de Ingestão (2 min) & Telemetria
+
+Uma conexão RTSP/TCP por câmera, 15s de warm-up descartados, 120s de coleta (`CLOCK_MONOTONIC`), sem decode, correlacionada com `ss -tinH`:
+
+| Câmera | Gaps RTP | Erros Depkt | Stalls (`max_gap`) | Retrans TCP | Reconexões | RSS | FDs |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **CAM 1** | 0 | 0 | 0 (`202 ms`) | 0 | 0 | `5,81 → 5,82 MB` | `10` |
+| **CAM 2** | 1 (5 pkts est.) | 0 | 8 (`1354 ms`) | 0 | 0 | `5,62 → 5,65 MB` | `10` |
+| **CAM 4** | 0 | 0 | 1 (`593 ms`) | 0 | 0 | `6,22 → 6,23 MB` | `10` |
+
+*CAM 3 (amostra inicial): 0 reconexões, 0 descontinuidades, RSS `5,74 → 5,76 MB`, 10 FDs fixos.*
+
+### Etapa C — Fan-Out Comprimido 1:N & Isolamento de Consumidor Lento
+
+Uma única conexão RTSP/TCP upstream (confirmada externamente via `ss -tnp`), **zero decode**, validação de payload e 0 drops em todos os consumidores rápidos:
+
+| Cenário | Consumidores | TCP Upstream | Decoder Ativo | CPU | RSS / PSS | Latência `p50 / p95 / p99` | Drops Lento |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **CAM 1** (`C1`) | 1 | `1` | `false` | 0,36% | `7,20 / 4,64 MB` | `31 / 54 / 215 µs` | — |
+| **CAM 1** (`C4`) | 25 | `1` | `false` | **0,39%** | **`7,38 / 4,81 MB`** | **`44 / 70 / 342 µs`** | — |
+| **CAM 1** (`C5`) | 10 + 1 lento | `1` | `false` | — | — | 10 rápidos: `450/450` | `380` (`max_q=7`) |
+| **CAM 2 HEVC** (`C5`) | 25 + 1 lento | `1` | `false` | — | — | 25 rápidos: `450/450` | `381` (`max_q=7`) |
+
+Escalar **CAM 1** de 1 para 25 consumidores acrescentou apenas **+0,03% de CPU** e **+176 KB de RSS** no total, mantendo `10` FDs fixos.
+
+### Etapa D — Decode Compartilhado, Correção CAS no SHM v2 & Soak de 15 min (`D1–D5 v2`)
+
+Comparativo entre `_pin_slot`/`_unpin_slot` não-atômico em Python puro e o helper C11 CAS (`_shm_atomic.so`, commit `e02c7fe`):
+
+| Teste | Configuração | `writer_dropped_frames` | `crc_errors` / `invalid` | Decoders | PSS / FDs do Writer |
+| :--- | :--- | :---: | :---: | :---: | :---: |
+| **`D1_25r` (antes do CAS)** | 25 leitores Python (não-atômico) | **`66`** (lost update) | — | 1 | — |
+| **`D1_25r` (pós-CAS)** | 25 leitores Python (`_shm_atomic.so`) | **`0`** | **`0 / 0`** | **1** | `1,22 MB / 4` |
+| **`D3` (multi-FPS)** | 15 / 5 / 1 FPS (10s) | `0` | `0 / 0` | **1** | `14,2 / 5,0 / 1,0 FPS` |
+| **`D5 v2` (soak 15 min)** | 4 leitores (15/5/1/4 FPS) + troca de epoch | **`0`** (`13.506/13.506`) | **`0 / 0`** | **1** | `1,64 MB / 4` |
+
+O `D5 v2` confirmou **1 decoder compartilhado**, **0 retries de pin**, latência de publicação **`11 / 18 / 69 µs`** (`p50/p95/p99`) e `epoch_changes=1` observado por **4/4** leitores (inclusive o leitor lento de 1 FPS que pulou o primeiro keyframe pós-transição).
+
+### Etapa E — Referência vs. MediaMTX v1.23.0 (CAM 1, 25 Consumidores)
+
+| Sistema | TCP Upstream | Transporte Testado | CPU Servidor | PSS Servidor | FDs Servidor |
+| :--- | :---: | :--- | :---: | :---: | :---: |
+| **HydraCore (`CompressedMediaHub`)** | `1` | Fan-out zero-copy in-process | `0,39%` | `4,81 MB` | `10` |
+| **MediaMTX v1.23.0 (Podman)** | `1` | Egress RTSP/TCP em loopback | `4,25%` | `55,31 MB` | `45` |
+
+> **Ressalva metodológica:** A Etapa E **não** comparou dois servidores RTSP/TCP idênticos lado a lado. O HydraCore executou fan-out zero-copy em memória, enquanto o MediaMTX serializou e transmitiu fluxos RTSP/TCP completos para 25 clientes em loopback (custo dos clientes medido à parte: `2,32% CPU`, `24,32 MB PSS`). Ambos mantiveram `1` conexão upstream, `0` erros de cliente, Annex-B válido e isolamento do consumidor lento.
+
+### Fase 1 — Diagnóstico de Periodicidade na CAM 5 Local
+
+Medição de 180s (`2.700/2.700` frames, `15,00 FPS`, `0` perda RTP): comparando `hydracore_direct` vs `mediamtx_relay`, a ingestão `retina` RTSP/TCP e o pacing RTP bruto de 90 kHz se mostraram saudáveis (`p50 79–80 ms`, `p95 81–82 ms`). Quatro stalls curtos de `259–278 ms` na rodada direta se concentraram em uma única janela de 11s de jitter Wi-Fi (RTT `5,39 → 11,88 ms`, `0` retransmissões).
+
+### Fase 2 — Matriz de Decode Real (`Software` vs. `CUVID`/NVDEC, Runs `#53–#64`)
+
+Medição de 20s em regime estacionário após 5s de warm-up (`CLOCK_MONOTONIC`) na **RTX 5090** (VRAM ociosa de base `~24,1 GB`, `dec% = 0,0%`). Todos os **12/12 runs** concluíram com **`0` timeouts, `0` crashes, `0` drops no writer, `1` decoder compartilhado** e **`fallback_reason = None`** em todas as rodadas `FfmpegCuvid`:
+
+| Câmera | Backend | Cons | Ingest / Decoded | FPS | `dec%` (NVDEC) | `ff_pss` | VRAM Máx | Latência `p50 / p95 / p99` |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **CAM 1** (H.264 4MP) | `FfmpegSoftware` | 1 / 3 | `300/300` · `300/300` | `15,0` | `0,0%` | `408 / 425 MB` | `24.152 / 24.124 MB` | `579/708/805` · `582/700/861 µs` |
+| **CAM 1** (H.264 4MP) | **`FfmpegCuvid`** | 1 / 3 | `300/300` · `300/300` | `15,0` | **`0,54 / 1,04%`** | **`313 / 319 MB`** | `24.708 / 24.685 MB` | **`359/515/632` · `334/505/580 µs`** |
+| **CAM 2** (HEVC 2K) | `FfmpegSoftware` | 1 / 3 | `302/300` · `300/300` | `15,0` | `0,0%` | `491 / 474 MB` | `24.131 / 24.135 MB` | `533/1458/2315` · `517/685/1205 µs` |
+| **CAM 2** (HEVC 2K) | **`FfmpegCuvid`** | 1 / 3 | `300/300` · `300/300` | `15,0` | **`0,74 / 1,04%`** | **`301 / 302 MB`** | `24.698 / 24.654 MB` | **`305/654/1363` · `318/631/1500 µs`** |
+| **CAM 5** (H.264 720p) | `FfmpegSoftware` | 1 / 3 | `301/301` · `300/300` | `15,05 / 15,0` | `0,0%` | `140 / 136 MB` | `24.074 / 24.074 MB` | `66/88/107` · `64/87/114 µs` |
+| **CAM 5** (H.264 720p) | **`FfmpegCuvid`** | 1 / 3 | `300/300` · `300/300` | `15,0` | `0,0%` | `182 / 182 MB` | `24.606 / 24.606 MB` | `63/82/106` · `61/81/102 µs` |
+
+> **Principais conclusões:**
+> - **Streams 4MP / 2K favorecem claramente CUVID:** **~1,7× menor latência `p50`** (`359 vs 579 µs` na CAM 1; `305 vs 533 µs` na CAM 2), **~95–190 MB menos RAM (`PSS`) no FFmpeg** e apenas **0,54–1,04% de uso NVDEC** (`~+550 MB` de VRAM para o contexto CUDA).
+> - **720p favorece Software em RAM:** o custo fixo do contexto CUDA (`~+532 MB` de VRAM, `+45 MB` de PSS no FFmpeg) supera o ganho do decode em hardware em 720p / 15 FPS. Na CAM 5 CUVID, `dec% = 0,0%` indica que o backend foi selecionado e executou corretamente (`fallback_reason = None`), com utilização NVDEC abaixo da resolução de amostragem de 1s do `dmon` (sem implicar uso nulo de hardware).
+> - **Deadlock circular de pipe corrigido:** rodar `FfmpegCuvid` inicialmente travava quando `stdin.write_all` síncrono disputava com `stdout_thread` em canal `bounded(8)`. Mover `stdin` para uma thread dedicada (`bounded(32)`), drenar `stdout_rx` enquanto `stdin_tx` estiver cheio e dropar ambos os endpoints antes de `join()` em `shutdown()` resolveu os 12/12 runs sem nenhum drop.
+> - **Nota sobre o harness:** `writer_cpu_pct` foi omitido desta tabela porque o `bench.py` lia `/proc/<pid>/stat` após o encerramento do processo (gerando valores negativos); corrigido em `benchmarks/bench.py` para as próximas execuções.
+
+<details>
+<summary><strong>Benchmarks Históricos (Legado v4 / v5 / v6 — HydraStream)</strong></summary>
+
+#### 1. Fan-Out 1:N Local (`benchmark_fanout_v5.csv`)
+
+[CSV](docs/assets/benchmark_fanout_v5.csv) · [PDF](docs/assets/benchmark_fanout_v5.pdf)
+
+| Consumidores | CPU MediaMTX | CPU HydraStream | RAM MediaMTX | RAM HydraStream | Latência Méd / P95 |
 | :---: | :---: | :---: | :---: | :---: | :---: |
-| **1** | 0,37% | **0,30%** | 55,35 MB | **17,81 MB** | 0,26 ms / 0,25 ms |
-| **5** | 0,75% | **0,40%** | 57,32 MB | **18,29 MB** | 0,41 ms / 0,37 ms |
-| **10** | 1,21% | **0,70%** | 59,35 MB | **18,76 MB** | 0,57 ms / 0,44 ms |
-| **25** | 2,24% | **0,70%** | 62,43 MB | **19,76 MB** | 0,51 ms / 0,74 ms |
-| **50** | 3,36% | **1,19%** (`2,8x` menor) | 65,18 MB | **20,73 MB** (`3,1x` menor) | **0,74 ms / 1,07 ms** |
+| **1** | 0,37% | 0,30% | 55,35 MB | 17,81 MB | 0,26 ms / 0,25 ms |
+| **5** | 0,75% | 0,40% | 57,32 MB | 18,29 MB | 0,41 ms / 0,37 ms |
+| **10** | 1,21% | 0,70% | 59,35 MB | 18,76 MB | 0,57 ms / 0,44 ms |
+| **25** | 2,24% | 0,70% | 62,43 MB | 19,76 MB | 0,51 ms / 0,74 ms |
+| **50** | 3,36% | 1,19% | 65,18 MB | 20,73 MB | 0,74 ms / 1,07 ms |
 
-![Comparativo CPU Fan-Out](docs/assets/v5_cpu.png)
+#### 2. Escala de Alta Densidade (`100` → `377` Câmeras, `benchmark_v4_2.csv`)
 
-![Comparativo RAM Fan-Out](docs/assets/v5_ram.png)
+[CSV](docs/assets/benchmark_v4_2.csv) · [PDF](docs/assets/benchmark_v4_2.pdf)
 
-### 2. Teste de Escala de Câmeras (`100` → `377` Câmeras, `benchmark_v4_2.csv`)
-
-Ingestão simultânea progressiva ([CSV bruto](docs/assets/benchmark_v4_2.csv) · [Relatório PDF](docs/assets/benchmark_v4_2.pdf)):
-
-| Câmeras | Concorrência | Operacionais | TTFF Médio | CPU Total | RAM RSS | Tráfego RX |
+| Alvo | Concorrência | Operacionais | TTFF Méd | CPU Total | RAM RSS | Mídia RX |
 | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **100** | 50 | `100 / 100` | 626,5 ms | 19,77% | 32,39 MB | 87,52 Mbps |
 | **200** | 50 | `200 / 200` | 635,2 ms | 42,54% | 57,95 MB | 170,12 Mbps |
 | **300** | 50 | `300 / 300` | 806,7 ms | 63,49% | 62,48 MB | 237,89 Mbps |
 | **377** | 20 | `373 / 377` | 826,4 ms | 72,18% | 79,35 MB | 264,62 Mbps |
 
-### 3. Teste de Estresse Sustentado com 377 Câmeras (`benchmark_377_v6.csv`)
+#### 3. Estresse Sustentado de 377 Câmeras (`benchmark_377_v6.csv`)
 
-Três repetições completas com 377 câmeras simultâneas ([CSV bruto](docs/assets/benchmark_377_v6.csv) · [JSON](docs/assets/benchmark_377_v6.json)):
+[CSV](docs/assets/benchmark_377_v6.csv) · [JSON](docs/assets/benchmark_377_v6.json)
 
-| Execução | Operacionais | FPS Total | CPU Total | RAM RSS | `/dev/shm` | Tráfego RX |
+| Run | Operacionais | FPS Total | CPU Total | RAM RSS | `/dev/shm` | Mídia RX |
 | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Rep 1** | `376 / 377` | **5.235,0 FPS** | 75,05% | 262,13 MB | 3.005,80 MB | 259,47 Mbps |
-| **Rep 2** | `366 / 377` | **5.092,6 FPS** | 73,05% | 338,34 MB | 2.928,46 MB | 247,41 Mbps |
-| **Rep 3** | `374 / 377` | **5.177,3 FPS** | 73,13% | 336,19 MB | 2.987,13 MB | 258,74 Mbps |
+| **Rep 1** | `376 / 377` | 5.235,0 FPS | 75,05% | 262,13 MB | 3.005,80 MB | 259,47 Mbps |
+| **Rep 2** | `366 / 377` | 5.092,6 FPS | 73,05% | 338,34 MB | 2.928,46 MB | 247,41 Mbps |
+| **Rep 3** | `374 / 377` | 5.177,3 FPS | 73,13% | 336,19 MB | 2.987,13 MB | 258,74 Mbps |
+
+</details>
 
 ---
 
-## Control Plane & API de Gestão
+## Limites Conhecidos & Roadmap
 
-O HydraStream inclui uma **API REST** de alta performance permitindo configurar streams dinamicamente, ajustar taxas de amostragem por analítico e acompanhar telemetria em tempo real:
-
-- **Documentação Swagger UI Interativa:** `http://localhost:8080/swagger/`
-- **Especificação OpenAPI 3.0:** `http://localhost:8080/swagger/doc.json`
-- **Bancada Embutida Minimalista WebCodecs (Mosaico, Playback, Storage & Cluster):** `http://localhost:8080/ui/`
-
-### Tabela de Endpoints
-
-| Método | Endpoint | Descrição |
-| :--- | :--- | :--- |
-| `GET` | `/api/v1/streams` | Lista os streams ativos (busca, filtro de tenant, ordenação, paginação) |
-| `POST` | `/api/v1/streams` | Registra um novo pipeline de stream RTSP ou vídeo |
-| `GET` | `/api/v1/streams/{id}` | Retorna detalhes do stream e consumidores cadastrados |
-| `DELETE` | `/api/v1/streams/{id}` | Encerra a ingestão e remove o stream |
-| `GET` | `/api/v1/streams/{id}/ingest` | Telemetria ao vivo da ingestão RTSP (FPS, bitrate, erros de socket) |
-| `PATCH` | `/api/v1/streams/{id}/consumers/{type}` | Atualiza dinamicamente o FPS alvo ou formato do analítico |
-| `GET` | `/api/v1/streams/{id}/recordings/fragments` | Lista segmentos/fragmentos de gravação de vídeo de um stream |
-| `POST` | `/api/v1/streams/{id}/recordings/fragments` | Envia e despacha fragmentos de vídeo gravados (Multipart / JSON / Binário) |
-| `GET` | `/api/v1/streams/{id}/recordings/fragments/{id}` | Download / streaming do trecho gravado com suporte a HTTP 206 Range |
-| `POST` | `/whep/{stream_id}` & `/api/v1/streams/{id}/whep` | Negociação de SDP Offer WebRTC HTTP Egress Protocol (WHEP) |
-| `OPTIONS` | `/whep/{stream_id}` & `/api/v1/streams/{id}/whep` | Preflight CORS e capacidades WHEP |
-| `PATCH` | `/whep/{stream_id}/sessions/{session_id}` | Troca de candidatos Trickle ICE WHEP |
-| `DELETE` | `/whep/{stream_id}/sessions/{session_id}` | Encerramento de sessão WHEP |
-| `GET` | `/api/v1/telemetry/stats` | Telemetria do Control Panel e histórico dos gráficos SVG ao vivo |
-| `GET` | `/api/v1/info` | Leitura dinâmica do hardware (modelo da GPU, VRAM, modos de aceleração) |
-| `GET` | `/ui/` | Bancada embutida minimalista (2 cores / 2 fontes) com Mosaico WebCodecs e Recording Server |
-| `GET` (WS) | `/api/v1/streams/{id}/wsp` | WebSocket binário WSP (9 bytes + Annex-B, `?profile=sub\|main`) para W3C WebCodecs |
-| `GET` / `PUT` | `/api/v1/storage/config` | Configuração do Archive Storage multi-disco (`jbod_spillover`, `mirror`, `parity` XOR, S3) |
-| `POST` | `/api/v1/storage/drives` | Adiciona um disco montado ao pool do Archive Storage |
-| `GET` | `/api/v1/storage/status` | Status de capacidade, degradação de paridade e failover Cloud S3 |
-| `POST` | `/api/v1/cluster/pair` | Pareamento NATS a quente de Recording Servers standalone com o Master |
-| `GET` | `/api/v1/cluster/topology` | Topologia e hardware do nó local (CPU, IP, GPU e memória) |
-| `GET` | `/healthz` & `/readyz` | Probes de liveness e readiness para Kubernetes |
-| `GET` | `/metrics` | Exportador de métricas para Prometheus |
+- **Recuperação de pin no SHM v2 após `SIGKILL`:** Um leitor morto por `SIGKILL` não executa `finally` / `_unpin_slot`, mantendo `pin_count` elevado. Está prevista recuperação por lease/TTL ou PID proprietário.
+- **Overhead do interpretador Python:** Cada processo Python consome ~10,8–12 MB de PSS. Em produção, os analíticos devem agrupar várias câmeras/modelos por worker.
+- **Decode zero-copy na GPU:** O backend `FfmpegCuvid` atual copia frames `GPU → stdout RAM → SHM`. A evolução para `NVDEC → CUDA IPC` in-process (direto na VRAM) será avaliada com os números da Fase 2.
+- **Validação ARM64:** O alvo atual de validação é `x86_64` + RTX 5090. Suporte a ARM64 exige validação dedicada com atomics Acquire/Release no hardware alvo.
+- **Hardening de CLI:** Em produção, use UDS ou variáveis de ambiente (`HYDRA_DECODE_URL`, `HYDRA_CAM5_URL`); evite passar URLs RTSP com credenciais em flags (`hydra-engine stream --url`).
+- **Testes de caos e fuzzing:** Planejados testes locais de SSRF em redirect RTSP `302`, `TCP RST` e fuzzing de H.264/H.265 truncado.
 
 ---
 
 ## Estrutura do Repositório
 
 ```text
-HydraStream/
+HydraCore/
 ├── cmd/
-│   └── hydrastream/        # Ponto de entrada do Control Plane em Go
+│   └── hydrastream/              # Entrypoint do Control Plane Go
 ├── crates/
-│   └── hydra-engine/       # Motor Data Plane em Rust (POSIX SHM, FPS Governor, C-ABI)
+│   └── hydra-engine/             # Data Plane em Rust (Tokio, SHM, WSP, RTMP)
 │       ├── src/
-│       │   ├── shm.rs      # Ring buffer circular atômico lock-free (/dev/shm)
-│       │   ├── governor.rs # Smart microsecond FPS Governor
-│       │   ├── pipeline.rs # Pipeline ponta-a-ponta de fan-out
-│       │   └── ffi.rs      # Bindings FFI em C para Go e Python
-│       └── Cargo.toml
+│       │   ├── control_api.rs    # API de controle UDS 0600 + SO_PEERCRED
+│       │   ├── media/            # CompressedMediaHub (fan-out 1:N Arc<[u8]>)
+│       │   ├── frame/            # HydraFrame (decode compartilhado sob demanda)
+│       │   ├── codecs/           # Adaptadores H.264 / H.265 / FFmpeg SW & CUVID
+│       │   ├── shm_v2/           # SHM v2 pin/refcount (8 slots, alinhado a 64B)
+│       │   ├── rtsp/             # Ingestão RTSP/TCP + ingest_metrics.rs lock-free
+│       │   ├── rtmp/             # Servidor RTMP push nativo (:1935)
+│       │   ├── transport/        # Abstrações de transporte
+│       │   ├── governor.rs       # Throttling de FPS por consumidor
+│       │   ├── shm.rs            # SHM v1 legado
+│       │   ├── wsp.rs            # WebSocket Stream Protocol binário (:8085)
+│       │   └── ffi.rs            # Exportação C-ABI FFI
+│       └── examples/             # Harnesses de câmeras reais (stage_c, stage_d, cam5)
 ├── internal/
-│   ├── domain/             # Entidades de Domínio DDD (Stream, Consumer, Telemetry)
-│   ├── ports/              # Interfaces da Arquitetura Hexagonal (UseCases, Ingestor, Repo)
-│   ├── application/        # Serviços de Aplicação & telemetria dinâmica
-│   └── adapters/
-│       ├── primary/http/   # Handlers HTTP, Telemetria, Logs e Docs OpenAPI Swagger
-│       └── secondary/
-│           ├── ingest/     # Demuxer nativo RFC 2326 RTSP / TCP / RTP
-│           ├── gpu/        # Detector de GPU NVIDIA em tempo real (RTX 5090/4090)
-│           ├── logger/     # In-memory thread-safe Ring Buffer log collector
-│           ├── memory/     # Repositório de streams em memória Thread-Safe
-│           └── shm/        # Adaptador Go para inspeção de POSIX SHM
-├── sdk/
-│   └── python/             # SDK Python Zero-Copy (`import hydrastream`)
-├── examples/
-│   └── python_consumer.py  # Exemplo de consumo zero-copy com OpenCV e YOLO
-├── bin/                    # Binários compilados e servidor MediaMTX local
-├── Makefile                # Automação de compilação, testes, benchmark e MediaMTX
-└── README.pt-BR.md
+│   ├── domain/                   # Entidades DDD puras (zero net/http)
+│   ├── ports/                    # Interfaces Hexagonais
+│   ├── application/              # Serviços de aplicação e telemetria de hardware
+│   └── adapters/                 # REST/Swagger, RTSP, GPU, logger, memory, NATS
+├── sdk/python/hydrastream/
+│   ├── reader_v2.py              # Leitor Python SHM v2 (pin/refcount, fail-closed)
+│   ├── _shm_atomic.c             # Helper C11 CAS (ACQUIRE/RELEASE)
+│   ├── _shm_atomic.so            # Biblioteca compartilhada compilada
+│   └── reader.py                 # Leitor v1 legado (depreciado)
+├── benchmarks/
+│   ├── bench.py                  # CLI unificada de benchmarks em SQLite
+│   ├── mediamtx_bench.yml        # Config do MediaMTX no Podman
+│   ├── cameras.local.txt         # URLs locais das câmeras (0600, gitignored)
+│   └── results.local.db          # Banco SQLite de resultados (0600, gitignored)
+├── Makefile                      # Automação de build, testes e benchmarks
+├── README.md                     # Documentação em inglês
+└── README.pt-BR.md               # Documentação em português
 ```
 
 ---
 
-## Endpoints de Telemetria e Saúde (Observabilidade em Tempo Real)
+## Exemplo Python — Leitor SHM v2
 
-| Endpoint | Método | Descrição |
-| :--- | :---: | :--- |
-| `GET /api/v1/health` | `GET` | Diagnóstico completo de integridade e prontidão dos subsistemas (RTSP, MediaMTX, SHM, NATS, GPU). |
-| `GET /api/v1/telemetry` | `GET` | Payload unificado contendo saúde, métricas de hardware e sumário de erros. |
-| `GET /api/v1/telemetry/hardware` | `GET` | Consumo em tempo real de CPU (núcleos/goroutines), RAM do Host/Go, VRAM/GPU Util/Temp (RTX 5090) e `/dev/shm`. |
-| `GET /api/v1/telemetry/logs` | `GET` | Consulta ao Ring Buffer de logs em memória com filtros (`level`, `component`, `limit`, `since`). |
-| `POST /api/v1/telemetry/logs` | `POST` | Ingestão manual de eventos diagnósticos. |
-| `GET /api/v1/telemetry/errors` | `GET` | Agregação de anomalias, contagem de erros por componente e histórico recente. |
-| `GET /healthz` & `/readyz` | `GET` | Probes padrão de liveness e readiness (HTTP 200 OK). |
-| `GET /swagger/` | `GET` | Documentação OpenAPI / Swagger UI interativa. |
+Compile o helper C11 CAS obrigatório uma vez (caso `_shm_atomic.so` ainda não exista):
 
----
-
-## Guia de Início Rápido
-
-### 1. Iniciar o HydraStream (Control Plane & Motor WSP Rust)
 ```bash
-make dev
-```
-> Inicia o Control Plane em Go em **`http://localhost:8080`** e o Motor WSP embutido em Rust em **`ws://localhost:8085`**.
-
-### 2. Iniciar o Servidor WSP Rust Standalone
-```bash
-make wsp-server
-```
-> Inicia o servidor Tokio WebSocket dedicado para entrega binária de fluxos WSP com aceleração NVENC dinâmica na porta `8085`.
-
-### 3. Transmitir um Padrão de Teste RTSP
-```bash
-make stream-sample
-```
-> Utiliza o FFmpeg para transmitir um feed de teste 1080p @ 30 FPS para `rtsp://localhost:8554/tenant_company_alpha/cam_entrance_01`.
-
-### 4. Executar os Testes Unitários Go e Rust
-```bash
-make test
+gcc -O3 -Wall -Wextra -Werror -shared -fPIC \
+  sdk/python/hydrastream/_shm_atomic.c \
+  -o sdk/python/hydrastream/_shm_atomic.so
 ```
 
-### 5. Ingestão Genérica 1:N e Entrega Contínua em Rust
-O HydraStream opera automaticamente com entrega simultânea **1 para N**:
-- **WSP Binário (`ws://localhost:8085/live/<stream_id>`)**: Exibição instantânea via WebCodecs (< 50ms de latência) com zero sobrecarga de negociação WebRTC.
-- **NVENC Dinâmico (`ws://localhost:8085/live/<stream_id>?codec=h264`)**: Transcodificação sob demanda acelerada por hardware em GPUs NVIDIA para fontes H.265.
-- **Zero-Copy SHM (`/dev/shm/hydra_<stream_id>`)**: Decodificado em tempo real pelo motor Rust, acessível diretamente pelos modelos YOLO e scripts de visão computacional.
-
-### 6. Executar o Benchmark de Zero-Copy em Rust
-```bash
-make benchmark
-```
-
----
-
-## Exemplo de Consumo Zero-Copy em Python
+Consuma frames decodificados sob `pin/refcount` com `target_fps` independente:
 
 ```python
-import cv2
-from hydrastream import SharedMemoryReader
+from hydrastream.reader_v2 import ShmV2Reader, ShmV2ClosedError, ShmV2GenerationChanged
 
-# Conecta ao buffer zero-copy do HydraStream com cadência de 15 FPS
-reader = SharedMemoryReader(stream_id="cam_entrance_01", target_fps=15)
-
-for frame in reader.stream():
-    # Acesso direto à matriz NumPy sem custo de decodificação no Python
-    cv2.imshow("HydraStream Feed", frame)
-    if cv2.waitKey(1) & 0xFF == ord('q'):
-        break
+with ShmV2Reader(shm_key="cam_entrance_01") as reader:
+    last_epoch = None
+    try:
+        for meta, payload in reader.stream(target_fps=5.0):
+            if last_epoch is not None and meta.stream_epoch != last_epoch:
+                print(f"Mudança de época do stream: {last_epoch} -> {meta.stream_epoch}")
+            last_epoch = meta.stream_epoch
+            # Processe os bytes brutos (meta.width, meta.height, meta.pts, meta.dts, ...)
+    except (ShmV2ClosedError, ShmV2GenerationChanged) as exc:
+        print(f"Reconectando após evento de ciclo de vida: {exc}")
 ```
+
+> *O `SharedMemoryReader` legado (SHM v1) continua disponível em `sdk/python/hydrastream/reader.py` apenas para compatibilidade e está depreciado.*
 
 ---
 
-## Fundamentos de Engenharia & Literatura de Referência
+## API REST & Telemetria (Control Plane)
 
-Os pilares arquiteturais do **Data Plane & Engine do HydraStream** (`crates/hydra-engine`) foram construídos diretamente sobre os princípios da literatura de engenharia de sistemas e concorrência em Rust:
+- **Swagger UI:** `http://localhost:8080/swagger/` · **OpenAPI JSON:** `http://localhost:8080/swagger/doc.json`
+- **Bancada WebCodecs Embutida:** `http://localhost:8080/ui/`
 
-1. 📖 **"Rust Atomics and Locks" por Mara Bos (O'Reilly)**
-   - **Protocolo MESI e Isolamento de Linhas de Cache:** Alinhamento estrito a 64 bytes (`#[repr(align(64))]`) em `ShmHeader` e `SlotHeader`, eliminando *False Sharing* nas caches L1/L2.
-   - **Ordenação Formal Happens-Before:** Uso rigoroso de `Ordering::Release` em produtores e `Ordering::Acquire` em consumidores, garantindo consistência de memória *zero-copy*.
-   - **Sincronização com Futex do Kernel (`SYS_futex`):** Espera baseada em endereço com despertar seletivo por Bitsets (`FUTEX_WAIT_BITSET` / `FUTEX_WAKE_BITSET`), eliminando a *manada tonante (thundering herd)* com 0% de uso de CPU em repouso.
-   - **Concorrência Lock-Free & RCU:** Listas encadeadas com `AtomicPtr` e padrão Read-Copy-Update (`RcuConfig`) para atualizações dinâmicas de peers e metadados sem bloquear os leitores.
-   - **Sincronização Híbrida Adaptativa:** `HybridMutex` de 3 estados (com até 100 iterações de *spin* via `std::hint::spin_loop()` antes da syscall) e tabela centralizada `ParkingTable`.
+| Método | Endpoint | Descrição |
+| :--- | :--- | :--- |
+| `GET` / `POST` | `/api/v1/streams` | Listar ou registrar pipelines RTSP/vídeo |
+| `GET` / `DELETE` | `/api/v1/streams/{id}` | Inspecionar ou encerrar um pipeline |
+| `GET` | `/api/v1/streams/{id}/ingest` | Telemetria RTSP/RTP em tempo real |
+| `PATCH` | `/api/v1/streams/{id}/consumers/{type}` | Ajustar FPS alvo ou formato de um consumidor |
+| `GET` (WS) | `/api/v1/streams/{id}/wsp` | Stream WebSocket binário WSP Annex-B para WebCodecs |
+| `POST` | `/whep/{stream_id}` | Negociação SDP WHEP (WebRTC Egress) |
+| `GET` | `/api/v1/telemetry` & `/api/v1/telemetry/hardware` | Saúde, CPU/memória, GPU e `/dev/shm` |
+| `GET` | `/api/v1/telemetry/logs` & `/api/v1/telemetry/errors` | Logs em ring buffer e contagem de erros |
+| `GET` | `/healthz`, `/readyz`, `/metrics` | Probes Kubernetes e métricas Prometheus |
 
-2. 📖 **"Effective Rust" por David Drysdale**
-   - **Robustez do Type System & Enums Ricos:** Modelagem de invariantes de estado em tempo de compilação.
-   - **Propagação Limpa de Erros:** Uso sistemático de `Result<T, StreamError>` e operador `?` com custo zero de runtime.
-   - **Escopo Estrito de Locks (Item 17):** Delimitação atômica de seções críticas para prevenção total de *Deadlocks* e inversão de prioridade.
-   - **Minimização de Visibilidade:** Encapsulamento com `pub(crate)` protegendo detalhes internos e expondo APIs limpas para C-ABI e Gateway Assíncrono Tokio.
+---
+
+## Quick Start & Comandos
+
+```bash
+# Compilar e rodar testes unitários (Go + Rust)
+make test && make build
+
+# Subir Control Plane Go (:8080) + Engine WSP Rust (:8085)
+make dev
+
+# Listar ou inspecionar runs de benchmark no SQLite
+python3 benchmarks/bench.py list
+python3 benchmarks/bench.py list --stage phase2_real_decode
+python3 benchmarks/bench.py show <run_id>
+python3 benchmarks/bench.py compare <id_a> <id_b>
+
+# Executar matriz de decode real da Fase 2 (Software vs CUVID/NVDEC)
+python3 benchmarks/bench.py decode --cameras 1,2,5 --warmup-sec 5 --measure-sec 20
+```
+
+> **Nota sobre o binário release em Rust:** O workspace Cargo gera o binário em `target/release/hydra-engine`; copie-o para `bin/hydra-engine` após compilar.
+
+---
+
+## Base de Engenharia & Literatura
+
+O Data Plane (`crates/hydra-engine`) aplica diretamente conceitos de engenharia de sistemas:
+
+1. **Rust Atomics and Locks** (Mara Bos, O'Reilly) — ordenação Acquire/Release, loops CAS sem *lost update*, alinhamento de cache (`#[repr(align(64))]`) e contadores lock-free (`Ordering::Relaxed`).
+2. **The Linux Programming Interface** (Michael Kerrisk) — ciclo de vida POSIX `shm_open`/`mmap`/`shm_unlink`, limite de buffer de pipe (64 KB), prevenção de processos zumbis (`kill` + `wait`) e autenticação `SO_PEERCRED` em UDS.
+3. **Systems Performance** (Brendan Gregg) — benchmarking ativo, `CLOCK_MONOTONIC`, separação de warm-up e uso de `PSS` (`smaps_rollup`) vs `RSS` para memória compartilhada.
+4. **Effective Rust** (David Drysdale) — modelagem de estado via tipos, escopo mínimo de locks e encapsulamento `pub(crate)`.
 
 ---
 
 ## Licença
 
-Este projeto está licenciado sob a [Licença MIT](LICENSE).
+Este projeto é licenciado sob a [Licença MIT](LICENSE).

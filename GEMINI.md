@@ -178,3 +178,13 @@ make test && make build
 ```
 
 Se qualquer etapa falhar, o código deve ser corrigido imediatamente antes de prosseguir.
+
+---
+
+## 8. Restrições Operacionais, Hardware & Segurança Local
+
+- **Alvo atual de validação:** `x86_64` + NVIDIA RTX 5090 (32 GB VRAM). **Não** introduza ressalvas ou bloqueadores de ARM64 sem solicitação explícita do usuário; caso ARM64 volte ao escopo no futuro, o SDK Python exige primitivas atômicas Acquire/Release adequadas e validação nessa arquitetura.
+- **Segurança de Credenciais RTSP:** Nunca imprima, grave em logs/JSON/DB, envie ao Git ou passe credenciais RTSP em argumentos de CLI (`argv` / `ps aux`). Mantenha `benchmarks/cameras.local.txt` e `benchmarks/results.local.db` com permissão `0600` (gitignored), sempre mascare URLs (`rtsp://***@...`) e passe URLs via variáveis de ambiente (`HYDRA_DECODE_URL`, `HYDRA_CAM5_URL`) ou UDS.
+- **Benchmarks Longos (Economia de Tokens):** Não execute benchmarks longos dentro da conversa sem necessidade. Prefira fornecer comandos reproduzíveis para o usuário rodar no próprio terminal e analisar os resultados no SQLite (`benchmarks/results.local.db`) quando concluir.
+- **Caminho de Build Rust:** O binário release do workspace é gerado em `target/release/hydra-engine` (e não em `crates/hydra-engine/target/release/`); copie-o para `bin/hydra-engine` após compilar.
+- **Protocolo SHM v2 (Python):** Nunca faça fallback silencioso para leitura/escrita não-atômica em Python puro. O helper C CAS `sdk/python/hydrastream/_shm_atomic.so` é obrigatório (fail-closed).
