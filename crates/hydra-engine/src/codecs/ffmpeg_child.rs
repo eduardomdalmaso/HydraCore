@@ -1,21 +1,23 @@
-//! Managed FFmpeg child process with dedicated stdout reader thread (bounded channel),
-//! 64 KB stderr ring buffer drain, and PR_SET_PDEATHSIG(SIGTERM) on Linux.
+//! Managed FFmpeg child process with dedicated stdin writer & stdout reader threads
+//! (bounded channels), 64 KB stderr ring buffer drain, and PR_SET_PDEATHSIG(SIGTERM) on Linux.
 
-use std::io::Read;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::io::{Read, Write};
+use std::process::{Child, Command, Stdio};
 use std::thread::{self, JoinHandle};
 
-use crossbeam_channel::{bounded, Receiver};
+use crossbeam_channel::{bounded, Receiver, Sender};
 
 use crate::codecs::ffmpeg_stderr::{StderrRing, MAX_STDERR_BYTES};
 use crate::codecs::{CodecError, DecoderBackendKind};
 use crate::media::types::{CodecKind, PixelFormat};
 
-const STDOUT_CHANNEL_CAP: usize = 8;
+const STDIN_CHANNEL_CAP: usize = 32;
+const STDOUT_CHANNEL_CAP: usize = 16;
 
 pub(crate) struct RunningChild {
     pub(crate) child: Child,
-    pub(crate) stdin: Option<ChildStdin>,
+    pub(crate) stdin_tx: Option<Sender<Vec<u8>>>,
+    stdin_thread: Option<JoinHandle<()>>,
     pub(crate) stdout_rx: Receiver<Vec<u8>>,
     stdout_thread: Option<JoinHandle<()>>,
     pub(crate) stderr_ring: StderrRing,
@@ -73,7 +75,10 @@ impl RunningChild {
         let mut child = cmd
             .spawn()
             .map_err(|e| CodecError::BackendError(format!("spawn ffmpeg failed: {}", e)))?;
-        let stdin = child.stdin.take();
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| CodecError::BackendError("missing ffmpeg stdin pipe".into()))?;
         let mut stdout = child
             .stdout
             .take()
@@ -84,6 +89,15 @@ impl RunningChild {
             .ok_or_else(|| CodecError::BackendError("missing ffmpeg stderr pipe".into()))?;
 
         let (stderr_ring, stderr_thread) = StderrRing::spawn_drain(stderr, MAX_STDERR_BYTES);
+        let (stdin_tx, stdin_rx) = bounded::<Vec<u8>>(STDIN_CHANNEL_CAP);
+        let stdin_thread = thread::spawn(move || {
+            for buf in stdin_rx {
+                if stdin.write_all(&buf).is_err() {
+                    break;
+                }
+                let _ = stdin.flush();
+            }
+        });
         let (tx, rx) = bounded::<Vec<u8>>(STDOUT_CHANNEL_CAP);
         let stdout_thread = thread::spawn(move || {
             loop {
@@ -101,7 +115,8 @@ impl RunningChild {
 
         Ok(Self {
             child,
-            stdin,
+            stdin_tx: Some(stdin_tx),
+            stdin_thread: Some(stdin_thread),
             stdout_rx: rx,
             stdout_thread: Some(stdout_thread),
             stderr_ring,
@@ -110,9 +125,15 @@ impl RunningChild {
     }
 
     pub(crate) fn shutdown(&mut self) {
-        drop(self.stdin.take());
+        // Drop both channel endpoints before joining threads so blocked
+        // stdin_rx recv or stdout_thread tx.send unblock immediately.
+        drop(self.stdin_tx.take());
+        drop(std::mem::replace(&mut self.stdout_rx, crossbeam_channel::never()));
         let _ = self.child.kill();
         let _ = self.child.wait();
+        if let Some(h) = self.stdin_thread.take() {
+            let _ = h.join();
+        }
         if let Some(h) = self.stdout_thread.take() {
             let _ = h.join();
         }

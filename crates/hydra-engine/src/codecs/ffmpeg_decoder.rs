@@ -1,11 +1,10 @@
 //! FFmpeg subprocess CodecAdapter with explicit backend policy (`Software`, `Cuvid`, `Auto`),
 //! zero shell intermediate, dedicated pipe threads, crash recovery with backoff, and `TimestampTracker`.
 
-use std::io::Write;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::TryRecvError;
+use crossbeam_channel::{TryRecvError, TrySendError};
 
 use crate::codecs::ffmpeg_child::RunningChild;
 use crate::codecs::ffmpeg_policy::{find_ffmpeg_bin, resolve_backend, BackendSelection, DecoderBackendPolicy};
@@ -223,9 +222,12 @@ impl CodecAdapter for FfmpegDecoder {
             return Ok(self.drain_ready_frames(false));
         }
         let _ = self.ensure_alive()?;
+        // Always drain decoded frames BEFORE writing to stdin to prevent circular
+        // pipe deadlock (stdout full -> ffmpeg blocks writing stdout -> stops reading stdin).
+        let mut out = self.drain_ready_frames(false);
         if self.awaiting_keyframe {
             if !pkt.is_keyframe {
-                return Ok(Vec::new());
+                return Ok(out);
             }
             self.awaiting_keyframe = false;
         }
@@ -239,28 +241,49 @@ impl CodecAdapter for FfmpegDecoder {
             None
         };
 
-        if let Some(ref mut p) = self.proc {
-            if let Some(ref mut stdin) = p.stdin {
-                if let Some(ref ed) = extradata {
-                    if !ed.is_empty() {
-                        stdin.write_all(ed).map_err(|e| CodecError::BackendError(e.to_string()))?;
+        // Helper: enqueue bytes to stdin thread without deadlocking if stdout is full.
+        // While stdin_tx is full, actively drain stdout_rx so FFmpeg can keep progressing.
+        let send_buf = |this: &mut Self, mut data: Vec<u8>, out: &mut Vec<RawDecodedFrame>| -> Result<(), CodecError> {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                out.extend(this.drain_ready_frames(false));
+                let tx_opt = this.proc.as_ref().and_then(|p| p.stdin_tx.as_ref());
+                let Some(tx) = tx_opt else {
+                    return Err(CodecError::BackendError("ffmpeg stdin channel closed".into()));
+                };
+                match tx.try_send(data) {
+                    Ok(()) => return Ok(()),
+                    Err(TrySendError::Disconnected(_)) => {
+                        let tail = this.proc.as_ref().map(|p| p.stderr_ring.tail()).unwrap_or_default();
+                        return Err(CodecError::BackendError(format!("stdin writer disconnected ({})", tail)));
                     }
-                    self.sent_extradata = true;
+                    Err(TrySendError::Full(returned)) => {
+                        data = returned;
+                        if Instant::now() >= deadline {
+                            let tail = this.proc.as_ref().map(|p| p.stderr_ring.tail()).unwrap_or_default();
+                            return Err(CodecError::BackendError(format!("stdin writer backpressure timeout ({})", tail)));
+                        }
+                        thread::sleep(Duration::from_millis(2));
+                    }
                 }
-                if let Err(e) = stdin.write_all(&pkt.data) {
-                    let tail = p.stderr_ring.tail();
-                    return Err(CodecError::BackendError(format!("stdin write failed: {} ({})", e, tail)));
-                }
-                let _ = stdin.flush();
             }
+        };
+
+        if let Some(ref ed) = extradata {
+            if !ed.is_empty() {
+                send_buf(self, ed.clone(), &mut out)?;
+            }
+            self.sent_extradata = true;
         }
+        send_buf(self, pkt.data.to_vec(), &mut out)?;
         self.stamps.push(pkt);
-        Ok(self.drain_ready_frames(false))
+        out.extend(self.drain_ready_frames(false));
+        Ok(out)
     }
 
     fn flush(&mut self) -> Result<Vec<RawDecodedFrame>, CodecError> {
         if let Some(ref mut p) = self.proc {
-            drop(p.stdin.take());
+            drop(p.stdin_tx.take());
         }
         let frames = self.drain_ready_frames(true);
         if let Some(mut old) = self.proc.take() {
