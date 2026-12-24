@@ -16,6 +16,7 @@ use crate::media::types::{CodecKind, CompressedPacket, PixelFormat, Timebase};
 
 const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024; // 64 MiB hard cap (above 8K RGB24)
 const RESPAWN_COOLDOWN: Duration = Duration::from_millis(250);
+const MAX_LATENCY_SAMPLES: usize = 4096;
 
 pub struct FfmpegDecoder {
     ffmpeg_bin: String,
@@ -24,6 +25,7 @@ pub struct FfmpegDecoder {
     config: Option<DecoderConfig>,
     proc: Option<RunningChild>,
     stamps: TimestampTracker,
+    decode_e2e_samples_us: Vec<u64>,
     awaiting_keyframe: bool,
     sent_extradata: bool,
     pending_discontinuity: bool,
@@ -48,6 +50,7 @@ impl FfmpegDecoder {
             config: None,
             proc: None,
             stamps: TimestampTracker::default(),
+            decode_e2e_samples_us: Vec::new(),
             awaiting_keyframe: true,
             sent_extradata: false,
             pending_discontinuity: false,
@@ -78,6 +81,10 @@ impl FfmpegDecoder {
 
     pub fn stderr_tail(&self) -> String {
         self.proc.as_ref().map(|p| p.stderr_ring.tail()).unwrap_or_default()
+    }
+
+    pub fn take_decode_e2e_samples_us(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.decode_e2e_samples_us)
     }
 
     fn spawn_process(&mut self) -> Result<(), CodecError> {
@@ -122,7 +129,12 @@ impl FfmpegDecoder {
             };
             let stamp = self.stamps.pop_next_presentation();
             let (pts, dts, timebase, ts_us, epoch, disc) = match stamp {
-                Some(s) => (s.pts, s.dts, s.timebase, s.timestamp_us, s.stream_epoch, s.discontinuity),
+                Some(s) => {
+                    if self.decode_e2e_samples_us.len() < MAX_LATENCY_SAMPLES {
+                        self.decode_e2e_samples_us.push(s.enqueued_at.elapsed().as_micros() as u64);
+                    }
+                    (s.pts, s.dts, s.timebase, s.timestamp_us, s.stream_epoch, s.discontinuity)
+                }
                 None => (0, 0, Timebase::RTP_90KHZ, 0, 1, true),
             };
             out.push(RawDecodedFrame {

@@ -2,12 +2,13 @@
 //! B-frame reordering WITHOUT using PTS as a unique map key (handles duplicates and missing stamps).
 
 use std::collections::VecDeque;
+use std::time::Instant;
 
 use crate::media::types::{CompressedPacket, Timebase};
 
 const DEFAULT_MAX_PENDING: usize = 128;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct InputStamp {
     pub pts: i64,
     pub dts: i64,
@@ -16,6 +17,7 @@ pub struct InputStamp {
     pub stream_epoch: u64,
     pub sequence: u64,
     pub discontinuity: bool,
+    pub enqueued_at: Instant,
 }
 
 pub struct TimestampTracker {
@@ -51,6 +53,7 @@ impl TimestampTracker {
             stream_epoch: pkt.stream_epoch,
             sequence: pkt.sequence,
             discontinuity: pkt.discontinuity,
+            enqueued_at: Instant::now(),
         });
     }
 

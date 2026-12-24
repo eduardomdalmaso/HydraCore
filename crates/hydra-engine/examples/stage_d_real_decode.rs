@@ -26,6 +26,8 @@ struct DecoderMeta {
     fallback_reason: Option<String>,
     crash_recoveries: u64,
     ffmpeg_child_pid: Option<u32>,
+    decode_e2e_us: Vec<u64>,
+    record_e2e: bool,
 }
 
 struct TrackedFfmpegDecoder {
@@ -34,12 +36,16 @@ struct TrackedFfmpegDecoder {
 }
 
 impl TrackedFfmpegDecoder {
-    fn sync_meta(&self) {
+    fn sync_meta(&mut self) {
+        let e2e = self.inner.take_decode_e2e_samples_us();
         let mut m = self.meta.lock();
         m.active_backend = self.inner.active_backend().map(|b| format!("{:?}", b));
         m.fallback_reason = self.inner.fallback_reason().map(|s| s.to_string());
         m.crash_recoveries = self.inner.crash_recoveries();
         m.ffmpeg_child_pid = self.inner.child_pid();
+        if m.record_e2e && !e2e.is_empty() {
+            m.decode_e2e_us.extend(e2e);
+        }
     }
 }
 
@@ -92,9 +98,12 @@ struct RealDecodeReport {
     published_frames: u64,
     writer_dropped_frames: u64,
     decode_fps: f64,
-    decode_latency_us_p50: Option<u64>,
-    decode_latency_us_p95: Option<u64>,
-    decode_latency_us_p99: Option<u64>,
+    push_packet_us_p50: Option<u64>,
+    push_packet_us_p95: Option<u64>,
+    push_packet_us_p99: Option<u64>,
+    decode_e2e_us_p50: Option<u64>,
+    decode_e2e_us_p95: Option<u64>,
+    decode_e2e_us_p99: Option<u64>,
 }
 
 fn pct(vals: &mut [u64], p: f64) -> Option<u64> {
@@ -220,7 +229,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             let snap = mgr.metrics(&key);
             base_decoded = snap.as_ref().map(|s| s.decoded_frames).unwrap_or(0);
             base_dropped = snap.as_ref().map(|s| s.writer_dropped_frames).unwrap_or(0);
-            let m = shared_meta.lock();
+            let mut m = shared_meta.lock();
+            m.record_e2e = true;
+            m.decode_e2e_us.clear();
             eprintln!("REAL_DECODE_MEASURE_START:pid={}", m.ffmpeg_child_pid.unwrap_or(0));
         }
 
@@ -278,8 +289,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let total_drop = snap.as_ref().map(|s| s.writer_dropped_frames).unwrap_or(0);
     let decoded = total_dec.saturating_sub(base_decoded);
     let dropped = total_drop.saturating_sub(base_dropped);
-    let m = shared_meta.lock().clone();
-
+    let mut m = shared_meta.lock().clone();
     let report = RealDecodeReport {
         codec: codec_str,
         requested_backend: backend_str,
@@ -303,9 +313,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         } else {
             0.0
         },
-        decode_latency_us_p50: pct(&mut lats, 50.0),
-        decode_latency_us_p95: pct(&mut lats, 95.0),
-        decode_latency_us_p99: pct(&mut lats, 99.0),
+        push_packet_us_p50: pct(&mut lats, 50.0),
+        push_packet_us_p95: pct(&mut lats, 95.0),
+        push_packet_us_p99: pct(&mut lats, 99.0),
+        decode_e2e_us_p50: pct(&mut m.decode_e2e_us, 50.0),
+        decode_e2e_us_p95: pct(&mut m.decode_e2e_us, 95.0),
+        decode_e2e_us_p99: pct(&mut m.decode_e2e_us, 99.0),
     };
     println!("{}", serde_json::to_string(&report)?);
     Ok(())
