@@ -1,0 +1,15 @@
+# Local benchmark config for MediaMTX v1.23.0 (bound strictly to 127.0.0.1 on host).
+api: yes
+apiAddress: :9997
+rtsp: yes
+rtspAddress: :8554
+rtspTransports: [tcp]
+authInternalUsers:
+  - user: any
+    pass:
+    ips: []
+    permissions:
+      - action: api
+      - action: read
+      - action: publish
+      - action: playback
