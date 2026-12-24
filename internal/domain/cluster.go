@@ -77,6 +77,9 @@ type StreamAssignment struct {
 	IngestFPS         float64        `json:"ingest_fps"`
 	Status            string         `json:"status"`
 	AssignedAt        time.Time      `json:"assigned_at"`
+	FencingToken      uint64         `json:"fencing_token,omitempty"`
+	StreamEpoch       uint64         `json:"stream_epoch,omitempty"`
+	OwnerToken        string         `json:"owner_token,omitempty"`
 }
 
 // MigrationEvent records an automatic or manual stream handoff between cluster nodes.

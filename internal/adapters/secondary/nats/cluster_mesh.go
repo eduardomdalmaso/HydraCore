@@ -209,6 +209,25 @@ func (m *ClusterNATSMesh) SaveClusterAssignment(_ context.Context, assignment do
 	}
 	assignment.SourceURL = domain.RedactURLCredentials(assignment.SourceURL)
 	assignment.SubstreamURL = domain.RedactURLCredentials(assignment.SubstreamURL)
+	if assignment.FencingToken > 0 {
+		if existingEntry, err := m.kv.Get(assignment.StreamID); err == nil {
+			var existing domain.StreamAssignment
+			if json.Unmarshal(existingEntry.Value(), &existing) == nil && existing.FencingToken > assignment.FencingToken {
+				return domain.ErrStaleFencingToken
+			}
+			data, err := json.Marshal(assignment)
+			if err != nil {
+				return err
+			}
+			if _, err := m.kv.Update(assignment.StreamID, data, existingEntry.Revision()); err != nil {
+				if isWrongLastSequence(err) {
+					return domain.ErrStaleFencingToken
+				}
+				return err
+			}
+			return nil
+		}
+	}
 	data, err := json.Marshal(assignment)
 	if err != nil {
 		return err

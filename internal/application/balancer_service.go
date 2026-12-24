@@ -23,6 +23,7 @@ type BalancerService struct {
 	apiBaseURL string
 	streamSvc  *StreamService
 	mesh       ports.ClusterMesh
+	leaseMgr   *LeaseManager
 	cfg        domain.BalancerConfig
 
 	mu               sync.RWMutex
@@ -75,6 +76,13 @@ func NewBalancerService(
 		lastMigratedAt: make(map[string]time.Time),
 		startedAt:      time.Now().UTC(),
 	}
+}
+
+// SetLeaseManager attaches an optional LeaseManager for per-SourceID CAS ownership and fencing.
+func (b *BalancerService) SetLeaseManager(lm *LeaseManager) {
+	b.mu.Lock()
+	b.leaseMgr = lm
+	b.mu.Unlock()
 }
 
 // Start launches heartbeat publishing, NATS mesh subscriptions, and (on Master) the rebalance loop.

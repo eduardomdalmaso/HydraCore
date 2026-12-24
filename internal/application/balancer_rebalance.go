@@ -13,11 +13,33 @@ import (
 )
 
 func (b *BalancerService) handleRemoteAssign(ctx context.Context, st *domain.Stream) error {
+	b.mu.RLock()
+	lm := b.leaseMgr
+	b.mu.RUnlock()
+	if lm != nil {
+		if _, err := lm.AcquireAndWatch(ctx, st.StreamID, func(sourceID string) {
+			_ = b.streamSvc.DeleteStreamLocal(context.Background(), sourceID)
+		}); err != nil {
+			return err
+		}
+		if err := b.streamSvc.RegisterStreamLocal(ctx, st); err != nil {
+			_ = lm.Release(ctx, st.StreamID)
+			return err
+		}
+		return nil
+	}
 	return b.streamSvc.RegisterStreamLocal(ctx, st)
 }
 
 func (b *BalancerService) handleRemoteUnassign(ctx context.Context, streamID string) error {
-	return b.streamSvc.DeleteStreamLocal(ctx, streamID)
+	b.mu.RLock()
+	lm := b.leaseMgr
+	b.mu.RUnlock()
+	err := b.streamSvc.DeleteStreamLocal(ctx, streamID)
+	if lm != nil {
+		_ = lm.Release(ctx, streamID)
+	}
+	return err
 }
 
 func (b *BalancerService) heartbeatLoop(ctx context.Context) {
