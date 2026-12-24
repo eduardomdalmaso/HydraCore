@@ -1,6 +1,7 @@
 //! SHM v2 Zero-Copy Ring Buffer using strict Reader Pin/Refcount ownership per slot.
 //! Zero concurrent read/write on non-atomic payload bytes (zero data race / UB by construction).
 
+pub mod lease;
 pub mod reader;
 pub mod writer;
 
@@ -89,6 +90,7 @@ pub struct ShmV2FrameMeta {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ShmV2Error {
     Closed,
+    LeaseTableFull,
     InvalidHeader(String),
     PayloadTooLarge { size: usize, max: usize },
     Io(String),

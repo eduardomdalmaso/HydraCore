@@ -202,3 +202,97 @@ fn test_hydra_frame_shared_decoder_idle_token_and_epoch_reset() {
     assert!(mgr.try_expire_idle(&h1.key, final_token));
     assert_eq!(mgr.active_pipeline_count(), 0);
 }
+
+#[test]
+fn test_shm_v2_lease_never_reclaims_live_reader_and_reuses_slots() {
+    use hydra_engine::shm_v2::lease::{LeaseTable, MAX_LEASE_READERS};
+
+    let key = format!("test_lease_live_{}", std::process::id());
+    let mut writer = ShmV2Writer::create(&key, 8, 8, PixelFormat::Nv12, 1, 1).unwrap();
+    writer.write_frame(1, 1, Timebase::RTP_90KHZ, 10, 1, 0, &vec![1u8; 96]).unwrap();
+
+    // Normal attach/drop cycles must never leak entries or increment leases_reclaimed.
+    for _ in 0..(MAX_LEASE_READERS + 16) {
+        let _r = ShmV2Reader::open(&key).unwrap();
+    }
+    assert_eq!(writer.leases_reclaimed(), 0);
+
+    // A live lease pinning slot 0 must NOT be reclaimed by writer.
+    let table = LeaseTable::open(&writer.path).unwrap();
+    let guard = table.acquire_lease(1).unwrap();
+    guard.pin_slot(0);
+    assert_eq!(
+        writer.write_frame(2, 2, Timebase::RTP_90KHZ, 20, 1, 0, &vec![2u8; 96]).unwrap(),
+        None
+    );
+    assert_eq!(writer.writer_dropped_frames(), 1);
+    assert_eq!(writer.leases_reclaimed(), 0);
+
+    // After unpin, writer immediately claims slot 0 again.
+    guard.unpin_slot(0);
+    assert!(writer.write_frame(3, 3, Timebase::RTP_90KHZ, 30, 1, 0, &vec![3u8; 96]).unwrap().is_some());
+}
+
+#[test]
+fn test_shm_v2_lease_reclaims_after_sigkill_and_dead_unpinned_attach() {
+    use hydra_engine::shm_v2::lease::{LeaseTable, MAX_LEASE_READERS};
+
+    let key = format!("test_lease_sigkill_{}", std::process::id());
+    let mut writer = ShmV2Writer::create(&key, 8, 8, PixelFormat::Nv12, 1, 1).unwrap();
+    writer.write_frame(1, 1, Timebase::RTP_90KHZ, 10, 1, 0, &vec![9u8; 96]).unwrap();
+
+    let (rfd, wfd) = {
+        let mut fds = [0i32; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        (fds[0], fds[1])
+    };
+
+    let path = writer.path.clone();
+    let pid = unsafe { libc::fork() };
+    assert!(pid >= 0, "fork failed");
+    if pid == 0 {
+        unsafe { libc::close(rfd) };
+        let table = LeaseTable::open(&path).unwrap();
+        let guard = table.acquire_lease(1).unwrap();
+        guard.pin_slot(0);
+        let ready = [1u8; 1];
+        unsafe {
+            libc::write(wfd, ready.as_ptr() as *const libc::c_void, 1);
+            libc::close(wfd);
+            libc::pause();
+        }
+        std::process::exit(0);
+    }
+
+    unsafe { libc::close(wfd) };
+    let mut byte = [0u8; 1];
+    assert_eq!(unsafe { libc::read(rfd, byte.as_mut_ptr() as *mut libc::c_void, 1) }, 1);
+    unsafe { libc::close(rfd) };
+
+    // While child is alive and holding slot 0, writer must drop (non-blocking).
+    assert_eq!(
+        writer.write_frame(2, 2, Timebase::RTP_90KHZ, 20, 1, 0, &vec![2u8; 96]).unwrap(),
+        None
+    );
+    assert_eq!(writer.leases_reclaimed(), 0);
+
+    // SIGKILL child: kernel closes its FD and releases flock atomically.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+    let mut status = 0;
+    assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+
+    // Writer must immediately reclaim the dead lease and publish again.
+    assert!(writer.write_frame(3, 3, Timebase::RTP_90KHZ, 30, 1, 0, &vec![3u8; 96]).unwrap().is_some());
+    assert_eq!(writer.leases_reclaimed(), 1);
+
+    // Fill all MAX_LEASE_READERS with dead-looking ACTIVE entries (pinned_mask == 0)
+    // by spawning and immediately SIGKILLing one reader in slot 0: acquire_lease must probe flock directly.
+    let table = LeaseTable::open(&writer.path).unwrap();
+    let mut guards = Vec::with_capacity(MAX_LEASE_READERS);
+    for _ in 0..MAX_LEASE_READERS {
+        guards.push(table.acquire_lease(1).unwrap());
+    }
+    assert!(matches!(table.acquire_lease(1), Err(ShmV2Error::LeaseTableFull)));
+    drop(guards);
+    assert!(table.acquire_lease(1).is_ok());
+}

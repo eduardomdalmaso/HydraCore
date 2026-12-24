@@ -8,6 +8,7 @@ use memmap2::{MmapMut, MmapOptions};
 
 use crate::media::types::{PixelFormat, Timebase};
 use crate::shm::{futex_wake_shared, HYDRA_MAGIC};
+use crate::shm_v2::lease::LeaseTable;
 use crate::shm_v2::{
     align_up_64, shm_v2_path, ShmV2Error, ShmV2Header, ShmV2SlotHeader, DEFAULT_V2_SLOTS,
     FRAME_FLAG_DISCONTINUITY, HYDRA_SHM_V2_VERSION, SHM_STATE_CLOSED, SHM_STATE_CLOSING,
@@ -26,6 +27,8 @@ pub struct ShmV2Writer {
     generation: u32,
     pending_discontinuity: bool,
     writer_dropped_frames: AtomicU64,
+    leases_reclaimed: AtomicU64,
+    lease_table: LeaseTable,
     _file: File,
 }
 
@@ -80,6 +83,8 @@ impl ShmV2Writer {
             sh.slot_state = AtomicU32::new(SLOT_FREE);
         }
 
+        let lease_table = LeaseTable::create(&path, generation)?;
+
         Ok(Self {
             key: key.to_string(),
             path,
@@ -92,12 +97,18 @@ impl ShmV2Writer {
             generation,
             pending_discontinuity: false,
             writer_dropped_frames: AtomicU64::new(0),
+            leases_reclaimed: AtomicU64::new(0),
+            lease_table,
             _file: file,
         })
     }
 
     pub fn writer_dropped_frames(&self) -> u64 {
         self.writer_dropped_frames.load(Ordering::Relaxed)
+    }
+
+    pub fn leases_reclaimed(&self) -> u64 {
+        self.leases_reclaimed.load(Ordering::Relaxed)
     }
 
     pub fn generation(&self) -> u32 {
@@ -179,15 +190,31 @@ impl ShmV2Writer {
             if sh.pin_count.load(Ordering::Acquire) != 0 {
                 continue;
             }
+            if self.lease_table.is_slot_pinned_seq_cst(idx) {
+                let rec = self.lease_table.reclaim_dead_for_slot(idx);
+                if rec > 0 {
+                    self.leases_reclaimed.fetch_add(rec, Ordering::Relaxed);
+                }
+                if self.lease_table.is_slot_pinned_seq_cst(idx) {
+                    continue;
+                }
+            }
             let cur = sh.slot_state.load(Ordering::Acquire);
             if cur == SLOT_WRITING {
                 continue;
             }
-            if sh.slot_state.compare_exchange(cur, SLOT_WRITING, Ordering::AcqRel, Ordering::Acquire).is_err() {
+            // Dekker / Store-Buffering handshake: SeqCst CAS paired with SeqCst read of pinned_mask
+            // (and SeqCst pin_slot + SeqCst slot_state load on the reader side).
+            if sh
+                .slot_state
+                .compare_exchange(cur, SLOT_WRITING, Ordering::SeqCst, Ordering::Acquire)
+                .is_err()
+            {
                 continue;
             }
-            // Re-check pin_count after transitioning to WRITING to close the acquire window.
-            if sh.pin_count.load(Ordering::Acquire) != 0 {
+            if sh.pin_count.load(Ordering::SeqCst) != 0
+                || self.lease_table.is_slot_pinned_seq_cst(idx)
+            {
                 sh.slot_state.store(cur, Ordering::Release);
                 continue;
             }
@@ -204,6 +231,7 @@ impl ShmV2Writer {
         hdr.notify_seq.fetch_add(1, Ordering::Release);
         unsafe { futex_wake_shared(&hdr.notify_seq, i32::MAX) };
         let _ = std::fs::remove_file(&self.path);
+        self.lease_table.remove_files();
     }
 }
 

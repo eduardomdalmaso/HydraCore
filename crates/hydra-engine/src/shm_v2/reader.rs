@@ -9,6 +9,7 @@ use memmap2::{MmapMut, MmapOptions};
 
 use crate::media::types::Timebase;
 use crate::shm::HYDRA_MAGIC;
+use crate::shm_v2::lease::{LeaseTable, ReaderLeaseGuard};
 use crate::shm_v2::{
     shm_v2_path, ShmV2Error, ShmV2FrameMeta, ShmV2Header, ShmV2SlotHeader, HYDRA_SHM_V2_VERSION,
     SHM_STATE_CLOSED, SLOT_READY,
@@ -19,6 +20,7 @@ pub struct ShmV2Reader {
     slot_count: usize,
     slot_size: usize,
     last_seq: u64,
+    lease: Option<ReaderLeaseGuard>,
     _file: File,
 }
 
@@ -35,10 +37,12 @@ impl ShmV2Reader {
         if hdr.magic != HYDRA_MAGIC || hdr.version != HYDRA_SHM_V2_VERSION {
             return Err(ShmV2Error::InvalidHeader("magic/version mismatch".into()));
         }
+        let lease = LeaseTable::open(&path)?.acquire_lease(hdr.generation)?;
         Ok(Self {
             slot_count: hdr.slot_count as usize,
             slot_size: hdr.slot_size as usize,
             last_seq: 0,
+            lease: Some(lease),
             mmap,
             _file: file,
         })
@@ -76,20 +80,31 @@ impl ShmV2Reader {
             let slot_off = 64 + idx * self.slot_size;
             let sh = unsafe { &*(self.mmap.as_ptr().add(slot_off) as *const ShmV2SlotHeader) };
 
-            // Acquire pin BEFORE inspecting state or payload.
-            sh.pin_count.fetch_add(1, Ordering::AcqRel);
-            if sh.slot_state.load(Ordering::Acquire) != SLOT_READY {
-                sh.pin_count.fetch_sub(1, Ordering::Release);
+            // Dekker / Store-Buffering handshake: acquire pin (SeqCst) BEFORE reading slot_state (SeqCst).
+            if let Some(ref l) = self.lease {
+                l.pin_slot(idx);
+            } else {
+                sh.pin_count.fetch_add(1, Ordering::SeqCst);
+            }
+            let unpin = |lease_opt: &Option<ReaderLeaseGuard>| {
+                if let Some(ref l) = lease_opt {
+                    l.unpin_slot(idx);
+                } else {
+                    sh.pin_count.fetch_sub(1, Ordering::Release);
+                }
+            };
+            if sh.slot_state.load(Ordering::SeqCst) != SLOT_READY {
+                unpin(&self.lease);
                 continue;
             }
             let seq = sh.slot_seq.load(Ordering::Acquire);
             if seq == 0 || seq <= self.last_seq {
-                sh.pin_count.fetch_sub(1, Ordering::Release);
+                unpin(&self.lease);
                 return Ok(None);
             }
             let psize = sh.payload_size as usize;
             if psize > self.slot_size - 64 {
-                sh.pin_count.fetch_sub(1, Ordering::Release);
+                unpin(&self.lease);
                 return Err(ShmV2Error::InvalidHeader("payload_size exceeds slot".into()));
             }
 
@@ -120,7 +135,7 @@ impl ShmV2Reader {
             };
 
             let closed = hdr.state.load(Ordering::Acquire) == SHM_STATE_CLOSED;
-            sh.pin_count.fetch_sub(1, Ordering::Release);
+            unpin(&self.lease);
 
             if closed {
                 return Err(ShmV2Error::Closed);
