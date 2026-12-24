@@ -188,9 +188,31 @@ Local Annex-B streams (`1 → 12` concurrent `FfmpegDecoder` instances, 3s warm-
 | **`FfmpegCuvid`** | 12 | **`207.40`** | **`5.85%`** | **`+6,872 MB`** | **`3,734.9 MB`** | **`78.28%`** | `11 µs` | **`800 ms`** |
 
 > **What this proved:**
-> - **First real bottleneck is VRAM per CUDA context, NOT NVDEC silicon:** Each FFmpeg CUVID subprocess consumes **`~573 MB` VRAM** (`+6,872 MB` for 12 streams → `31.0 / 32.0 GB` with 24.1 GB already used elsewhere), while NVDEC silicon is only **`5.85%`**. That motivated the explicit RAII `CuvidBudget` (`HYDRA_MAX_CUVID_SESSIONS` + `HYDRA_MIN_CUVID_FREE_VRAM_MB`) with transparent fallback to Software under `DecoderBackendPolicy::Auto`.
-> - **True `decode_e2e_us` is ~1.8× faster on CUVID (`~733–800 ms` vs `~1.40–1.53 s` `p50`)**, confirming why `push_packet_us` (`8–24 µs`) must never be conflated with real packet-in → same-frame-out decode latency.
-> - **Host RAM savings scale linearly:** At 12 streams, CUVID saves **`~1.07 GB`** of FFmpeg host `PSS` (`3,735 MB` vs `4,801 MB`).
+> - **First real bottleneck is VRAM per CUDA context + pipe/host overhead, NOT NVDEC silicon:** Each FFmpeg CUVID subprocess consumes **`~566–597 MB` VRAM** (`+6.87 GB` for 12 H.264 streams; `+18.11 GB` for 32 streams) while NVDEC silicon is only **`5.85%` at 12 streams** and **`15.52%` at 32 streams**. That motivated the explicit RAII `CuvidBudget` (`HYDRA_MAX_CUVID_SESSIONS` + `HYDRA_MIN_CUVID_FREE_VRAM_MB`) with transparent fallback to Software under `DecoderBackendPolicy::Auto`.
+> - **True `decode_e2e_us` is ~1.8–2.1× faster on CUVID** (`~733–800 ms` vs `~1.40–1.53 s` `p50` on H.264 4MP; `~467–600 ms` vs `~1.13–1.27 s` on HEVC 2K), confirming why `push_packet_us` (`8–24 µs`) must never be conflated with real packet-in → same-frame-out decode latency.
+> - **Host RAM savings scale linearly:** At 12 streams, CUVID saves **`~1.07 GB`** of FFmpeg host `PSS` on H.264 4MP (`3,735 MB` vs `4,801 MB`) and **`~1.57 GB`** on HEVC 2K (`3,394 MB` vs `4,961 MB`).
+
+### Phase 3b — HEVC 2K (`2560×1440 @ 15 FPS`, `#73–#80`) & H.264 4MP High-Scale (`16–32`, `#81–#83`)
+
+Measured with Ollama unloaded (`~1.53–1.58 GB` idle VRAM, **`~29.7 GB` free**). **0 errors, 0 crashes, 0 timeouts** across all 11 runs:
+
+| Profile | Backend | Streams | Agg FPS | `dec%` | VRAM Delta | Host `ff_pss` | `W_CPU` | `push p99` | True `e2e p50` |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **HEVC 2K** | `FfmpegSoftware` | 1 | `17.27` | `0.0%` | `+92 MB` | `449.1 MB` | `1.73%` | `25 µs` | `1,133 ms` |
+| **HEVC 2K** | `FfmpegSoftware` | 12 | `206.67` | `0.0%` | `+55 MB` | **`4,961.0 MB`** | `62.87%` | `3,217 µs` | `1,133 ms` |
+| **HEVC 2K** | **`FfmpegCuvid`** | 1 | `17.80` | `0.74%` | `+649 MB` | `345.0 MB` | `1.74%` | `23 µs` | `600 ms` |
+| **HEVC 2K** | **`FfmpegCuvid`** | 4 | `71.67` | `5.21%` | `+2,426 MB` | `1,182.7 MB` | `15.87%` | `48 µs` | `467 ms` |
+| **HEVC 2K** | **`FfmpegCuvid`** | 8 | `142.47` | `5.53%` | `+4,791 MB` | `2,342.8 MB` | `44.88%` | `89 µs` | `533 ms` |
+| **HEVC 2K** | **`FfmpegCuvid`** | 12 | **`214.00`** | `5.70%` | `+7,160 MB` | **`3,394.0 MB`** | `77.06%` | **`406 µs`** | **`533 ms`** |
+| **H.264 4MP** | **`FfmpegCuvid`** | 16 | `275.47` | `7.50%` | `+9,059 MB` | `5,072.9 MB` | `109.63%` | `665 µs` | `867 ms` |
+| **H.264 4MP** | **`FfmpegCuvid`** | 24 | `390.33` | `11.81%` | `+13,590 MB` | `7,214.6 MB` | `141.47%` | `10,447 µs` | `800 ms` |
+| **H.264 4MP** | **`FfmpegCuvid`** | **32** | **`482.87`** | **`15.52%`** | **`+18,108 MB`** | **`9,958.1 MB`** | **`188.49%`** | **`43,731 µs`** | **`1,000 ms`** |
+
+> **High-scale takeaway & caveats (specific to this RTX 5090 + driver + FFmpeg subprocess setup):**
+> - On RTX 5090, **32 simultaneous 4MP H.264 streams hit `482.87 FPS` aggregate** with `15.52%` reported NVDEC (`dec%`), while **VRAM (`+18.11 GB` across 32 contexts)**, **FFmpeg host RAM (`9.96 GB` PSS)**, and **pipe copy CPU (`188.5%` writer CPU)** grew significantly, with the `push_packet_us p99` knee appearing between `16` (`665 µs`) and `24` (`10,447 µs`) streams.
+> - **Low `dec%` does not guarantee headroom:** It does not rule out synchronization, surface management, host transfer, or decoder-feeding limits.
+> - **`decode_e2e_us` semantics (`467–1,133 ms` `p50`):** Values reflect the full window from `TimestampTracker::push` to frame exit from the FFmpeg subprocess pipe (including FFmpeg internal buffering/DPB queue wait), and merit separate validation against capture-to-ready latency.
+> - These observations are scoped to this hardware/software stack and motivate evaluating **in-process shared CUDA context (`NVDEC → CUDA IPC`)** rather than scaling subprocess count.
 
 <details>
 <summary><strong>Historical Benchmarks (Legacy v4 / v5 / v6 — HydraStream)</strong></summary>
