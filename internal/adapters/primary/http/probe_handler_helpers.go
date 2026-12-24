@@ -6,7 +6,7 @@ import (
 	"strings"
 )
 
-func injectCredsURL(rawURL, user, pass string) string {
+func applyEphemeralAuth(rawURL, user, pass string) string {
 	rawURL = strings.TrimSpace(rawURL)
 	if rawURL == "" || user == "" {
 		return rawURL
@@ -40,7 +40,7 @@ func candidateRTSPURLsForHost(ip string, port int, user, pass string) []string {
 	}
 	var out []string
 	for _, p := range []string{"/stream1", "/cam/realmonitor?channel=1&subtype=0", "/Streaming/Channels/101", "/live/ch0", "/"} {
-		u := injectCredsURL(fmt.Sprintf("rtsp://%s:%d%s", ip, port, p), user, pass)
+		u := applyEphemeralAuth(fmt.Sprintf("rtsp://%s:%d%s", ip, port, p), user, pass)
 		out = append(out, u)
 	}
 	return out

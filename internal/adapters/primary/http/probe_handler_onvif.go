@@ -236,10 +236,10 @@ func (h *Handler) probeONVIF(w http.ResponseWriter, r *http.Request, req StreamP
 		}
 	}
 
-	mainRTSP := injectCredsURL(dev.RTSPURL, req.Username, req.Password)
+	mainRTSP := domain.RedactURLCredentials(dev.RTSPURL)
 	subRTSP := deriveSubstreamURL(mainRTSP)
 	if len(dev.Profiles) >= 2 && dev.Profiles[1].RTSPStream != "" {
-		subRTSP = injectCredsURL(dev.Profiles[1].RTSPStream, req.Username, req.Password)
+		subRTSP = domain.RedactURLCredentials(dev.Profiles[1].RTSPStream)
 	}
 	_ = json.NewEncoder(w).Encode(StreamProbeResponse{
 		Online:         true,

@@ -34,9 +34,8 @@ func main() {
 	hw := gpu.DetectHardware()
 
 	streamRepo := memory.NewStreamRepository()
-	deviceRepo := memory.NewDeviceRepository()
+	secretVault, deviceRepo := initVaultAndDeviceRepo()
 	sourceRepo := memory.NewMediaSourceRepository()
-	secretVault := memory.NewMemorySecretVault()
 	rtspIngestor := ingest.NewRTSPIngestor()
 	onvifAdapter := onvif.NewONVIFAdapter()
 

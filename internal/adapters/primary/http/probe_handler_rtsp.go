@@ -20,6 +20,7 @@ import (
 	"hydrastream/internal/adapters/secondary/netguard"
 	"hydrastream/internal/adapters/secondary/proc"
 	"hydrastream/internal/adapters/secondary/rust"
+	"hydrastream/internal/domain"
 )
 
 func extractMediaInfoFromFFmpeg(outStr string) (codec string, resolution string, fps int) {
@@ -212,7 +213,7 @@ func (h *Handler) probeRTSP(w http.ResponseWriter, req StreamProbeRequest) {
 	}
 
 	if authUser != "" {
-		targetURL = injectCredsURL(targetURL, authUser, authPass)
+		targetURL = applyEphemeralAuth(targetURL, authUser, authPass)
 	}
 	targetURL = strings.Replace(targetURL, "%24", "$", -1)
 	if pinned, ok := pinHost(targetURL); ok {
@@ -270,8 +271,8 @@ func (h *Handler) probeRTSP(w http.ResponseWriter, req StreamProbeRequest) {
 			Resolution:   rustRes.Resolution,
 			FPS:          rustRes.FPS,
 			SnapshotURL:  b64Snap,
-			RTSPURL:      targetURL,
-			SubstreamURL: deriveSubstreamURL(targetURL),
+			RTSPURL:      domain.RedactURLCredentials(targetURL),
+			SubstreamURL: deriveSubstreamURL(domain.RedactURLCredentials(targetURL)),
 		}
 		if resp.Manufacturer == "" {
 			resp.Manufacturer, resp.Model = detectHardwareFromRTSP(targetURL, "")
@@ -311,8 +312,8 @@ func (h *Handler) probeRTSP(w http.ResponseWriter, req StreamProbeRequest) {
 				Resolution:   res,
 				FPS:          fps,
 				SnapshotURL:  b64,
-				RTSPURL:      targetURL,
-				SubstreamURL: deriveSubstreamURL(targetURL),
+				RTSPURL:      domain.RedactURLCredentials(targetURL),
+				SubstreamURL: deriveSubstreamURL(domain.RedactURLCredentials(targetURL)),
 			}
 			if resp.Manufacturer == "" {
 				resp.Manufacturer, resp.Model = detectHardwareFromRTSP(targetURL, outStr)

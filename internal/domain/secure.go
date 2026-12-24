@@ -21,10 +21,25 @@ var (
 	ErrInvalidSource             = errors.New("invalid media source")
 	ErrEndpointHasCredentials    = errors.New("endpoint must not contain embedded credentials")
 	ErrLegacySourceReadOnly      = errors.New("legacy stream source is read-only; delete via /api/v1/streams")
-	ErrUnsupportedForDeviceKind  = errors.New("operation not supported for this device kind")
-	ErrDeviceAuthFailed          = errors.New("device authentication failed")
-	ErrResponseTooLarge          = errors.New("remote response exceeds maximum allowed size")
+	ErrUnsupportedForDeviceKind   = errors.New("operation not supported for this device kind")
+	ErrDeviceAuthFailed           = errors.New("device authentication failed")
+	ErrResponseTooLarge           = errors.New("remote response exceeds maximum allowed size")
+	ErrInvalidMasterKey           = errors.New("invalid or missing master key")
+	ErrKeyVersionNotFound         = errors.New("encryption key version not found")
+	ErrInsecureKeyFilePermissions = errors.New("master key file permissions must be 0600")
+	ErrSecretDecryptFailed        = errors.New("failed to decrypt credential secret")
 )
+
+// EncryptedSecretEnvelope is the persisted representation of a secret encrypted with AES-256-GCM.
+// Plaintext secrets are never written to disk; AAD binds tenantID, credentialID, and keyID with length prefixes.
+type EncryptedSecretEnvelope struct {
+	KeyID        string `json:"key_id"`
+	TenantID     string `json:"tenant_id"`
+	CredentialID string `json:"credential_id"`
+	Username     string `json:"username,omitempty"`
+	Nonce        []byte `json:"nonce"`
+	Ciphertext   []byte `json:"ciphertext"`
+}
 
 // CredentialRef is an opaque reference to a secret stored in SecretVault.
 // It never carries plaintext passwords or tokens.

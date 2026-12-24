@@ -13,3 +13,9 @@ type SecretVault interface {
 	Resolve(ctx context.Context, tenantID string, ref domain.CredentialRef) (username string, secret domain.Secret, err error)
 	Delete(ctx context.Context, tenantID, credentialID string) error
 }
+
+// KeyRotator allows re-encrypting stored envelopes under the active master key version.
+type KeyRotator interface {
+	RotateKeys(ctx context.Context) (rotatedCount int, err error)
+	ActiveKeyID() string
+}
