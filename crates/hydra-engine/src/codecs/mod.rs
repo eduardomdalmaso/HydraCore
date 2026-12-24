@@ -2,6 +2,11 @@
 //! - `CodecAdapter`: backend-agnostic decoder interface (Mock, FFmpeg software, FFmpeg CUVID/NVDEC).
 //! - `BitstreamNormalizer`: protocol-independent normalization (Annex-B / AVCC -> canonical Annex-B CompressedPacket).
 
+mod ffmpeg_child;
+pub mod ffmpeg_decoder;
+pub mod ffmpeg_policy;
+pub mod ffmpeg_stderr;
+pub mod ffmpeg_timestamp;
 pub mod h264;
 pub mod h265;
 pub mod mock_decoder;
