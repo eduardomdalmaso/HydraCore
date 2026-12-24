@@ -1,8 +1,10 @@
 pub mod bind_policy;
 pub mod codecs;
+pub mod frame;
 pub mod media;
 pub mod registry;
 pub mod shm;
+pub mod shm_v2;
 pub mod governor;
 pub mod pipeline;
 pub mod transport;
