@@ -188,3 +188,12 @@ Se qualquer etapa falhar, o código deve ser corrigido imediatamente antes de pr
 - **Benchmarks Longos (Economia de Tokens):** Não execute benchmarks longos dentro da conversa sem necessidade. Prefira fornecer comandos reproduzíveis para o usuário rodar no próprio terminal e analisar os resultados no SQLite (`benchmarks/results.local.db`) quando concluir.
 - **Caminho de Build Rust:** O binário release do workspace é gerado em `target/release/hydra-engine` (e não em `crates/hydra-engine/target/release/`); copie-o para `bin/hydra-engine` após compilar.
 - **Protocolo SHM v2 (Python):** Nunca faça fallback silencioso para leitura/escrita não-atômica em Python puro. O helper C CAS `sdk/python/hydrastream/_shm_atomic.so` é obrigatório (fail-closed).
+- **Invariantes SHM v2 Lease (`flock` + `SIGKILL`):**
+  - Handshake `slot_state ↔ pinned_mask` exige **`SeqCst`** nos dois lados (padrão Dekker/Store-Buffering); `AcqRel`/`Acquire` isolados não bastam. Unpin pode permanecer `Release`.
+  - Ao adquirir lease, sonde `flock(LOCK_EX | LOCK_NB)` diretamente em `0..MAX_LEASE_READERS` (não confie só em `state == FREE`, senão entradas `ACTIVE` com `pinned_mask == 0` vazam após `SIGKILL` → `LeaseTableFull`).
+  - Em Python, `O_CLOEXEC`/`set_inheritable(False)` **não** fecha FD em `fork()` sem `exec()`; mantenha `os.register_at_fork(after_in_child=...)` via `weakref.ref` no `reader_v2.py`.
+  - `.leases` ausente é fail-closed (`allow_legacy_unleased=False`) e `LeaseTableFull` retorna erro explícito.
+- **Decoder FFmpeg & Budgets de Admissão:**
+  - **Proibido** `try_send` com descarte silencioso na `stdout_thread`: o `rawvideo` não carrega headers/timestamps e um único drop desalinha o `TimestampTracker` (PTS/DTS) até troca de epoch.
+  - Mantenha `stdin` em thread dedicada (`stdin_thread`), drene `stdout_rx` sob backpressure e faça `drop` dos dois lados dos canais antes de `join()` no `shutdown()` para evitar deadlock circular de pipes.
+  - `SoftwareBudget` deve ler **`MemAvailable`** em `/proc/meminfo` (nunca `MemFree` nem `load average` isolado) com teto por `available_parallelism()`; `CuvidBudget` deve limitar sessões/VRAM via lease RAII (não decidir apenas por resolução).
