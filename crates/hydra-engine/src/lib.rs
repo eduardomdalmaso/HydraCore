@@ -1,4 +1,6 @@
 pub mod bind_policy;
+pub mod codecs;
+pub mod media;
 pub mod registry;
 pub mod shm;
 pub mod governor;
