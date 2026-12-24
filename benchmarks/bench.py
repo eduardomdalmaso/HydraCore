@@ -421,6 +421,171 @@ def cmd_decode(args: argparse.Namespace) -> None:
                 )
 
 
+def cmd_scale(args: argparse.Namespace) -> None:
+    import tempfile
+
+    codec = "hevc" if args.codec.lower() in ("hevc", "h265") else "h264"
+    streams_list = [int(x.strip()) for x in args.streams.split(",") if x.strip()]
+    backends = [x.strip() for x in args.backends.split(",") if x.strip()]
+    conn = open_db(Path(args.db))
+    clk_tck = os.sysconf(os.sysconf_names["SC_CLK_TCK"])
+
+    tmp_file: Optional[Path] = None
+    input_path = args.input
+    if not input_path:
+        enc = "libx265" if codec == "hevc" else "libx264"
+        fmt = "hevc" if codec == "hevc" else "h264"
+        fd, name = tempfile.mkstemp(prefix="hydra_scale_", suffix=f".{fmt}")
+        os.close(fd)
+        tmp_file = Path(name)
+        input_path = str(tmp_file)
+        print(f"[GEN] Generating local {args.width}x{args.height}@{args.fps} {codec} Annex-B sample (4s)...", flush=True)
+        gen_cmd = [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", f"testsrc2=size={args.width}x{args.height}:rate={args.fps}",
+            "-t", "4", "-c:v", enc, "-pix_fmt", "yuv420p",
+            "-g", str(max(1, int(args.fps * 2))), "-bf", "0",
+            "-f", fmt, input_path,
+        ]
+        subprocess.run(gen_cmd, check=True, timeout=60)
+
+    try:
+        # GPU idle baseline
+        idle_stop = threading.Event()
+        idle_dmon: List[Dict[str, int]] = []
+        t_idle = threading.Thread(target=sample_dmon_continuous, args=(idle_stop, idle_dmon), daemon=True)
+        t_idle.start()
+        time.sleep(3.0)
+        idle_stop.set()
+        t_idle.join(timeout=3)
+        idle_vram = gpu_vram_mb()
+        idle_dec = round(sum(x["dec"] for x in idle_dmon) / len(idle_dmon), 2) if idle_dmon else None
+        print(f"[GPU IDLE] dec={idle_dec}% vram={idle_vram}MB", flush=True)
+
+        for backend in backends:
+            for n_streams in streams_list:
+                label = f"SCALE_{codec}_{args.width}x{args.height}_{backend}_{n_streams}s"
+                print(f"[SCALE] {label} | fps={args.fps} warmup={args.warmup_sec}s measure={args.measure_sec}s", flush=True)
+                cmd = [
+                    args.binary,
+                    "--input", input_path,
+                    "--codec", codec,
+                    "--backend", backend,
+                    "--streams", str(n_streams),
+                    "--width", str(args.width),
+                    "--height", str(args.height),
+                    "--fps", str(args.fps),
+                    "--warmup-sec", str(args.warmup_sec),
+                    "--measure-sec", str(args.measure_sec),
+                ]
+                proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                started = threading.Event()
+                ff_pids: List[int] = []
+                err_tail: List[str] = []
+
+                def watch_err() -> None:
+                    assert proc.stderr is not None
+                    for line in proc.stderr:
+                        t = line.strip()
+                        if t.startswith("SCALE_MEASURE_START:pids="):
+                            raw_pids = t.split("=", 1)[1]
+                            ff_pids.extend(int(p) for p in raw_pids.split(",") if p.strip().isdigit())
+                            started.set()
+                        elif t and len(err_tail) < 8:
+                            err_tail.append(t[:200])
+
+                t_err = threading.Thread(target=watch_err, daemon=True)
+                t_err.start()
+                dmon_stop = threading.Event()
+                dmon_samples: List[Dict[str, int]] = []
+                t_dmon = threading.Thread(target=sample_dmon_continuous, args=(dmon_stop, dmon_samples), daemon=True)
+                t_dmon.start()
+
+                w_cpu0 = w_cpu_last = 0
+                t0 = None
+                t_spawn = time.monotonic()
+                run_timeout = max(60.0, args.warmup_sec + args.measure_sec + 45.0)
+                timed_out = False
+                w_pss_max = ff_pss_total_max = vram_max = 0
+                while proc.poll() is None:
+                    if (time.monotonic() - t_spawn) > run_timeout:
+                        timed_out = True
+                        proc.kill()
+                        for pid in ff_pids:
+                            try:
+                                os.kill(pid, 9)
+                            except OSError:
+                                pass
+                        break
+                    if started.is_set() and t0 is None:
+                        t0 = time.monotonic()
+                        w_cpu0 = read_cpu_ticks(proc.pid)
+                        w_cpu_last = w_cpu0
+                    if started.is_set():
+                        cur = read_cpu_ticks(proc.pid)
+                        if cur >= w_cpu_last:
+                            w_cpu_last = cur
+                        w_pss_max = max(w_pss_max, read_smaps_pss_rss(proc.pid)["pss_kb"])
+                        ff_sum = sum(read_smaps_pss_rss(pid)["pss_kb"] for pid in ff_pids)
+                        ff_pss_total_max = max(ff_pss_total_max, ff_sum)
+                        vm = gpu_vram_mb()
+                        if vm is not None:
+                            vram_max = max(vram_max, vm)
+                    time.sleep(1.0)
+
+                elapsed = (time.monotonic() - t0) if t0 else args.measure_sec
+                w_cpu = round((max(0, w_cpu_last - w_cpu0) / clk_tck) / max(0.01, elapsed) * 100.0, 2)
+                dmon_stop.set()
+                t_dmon.join(timeout=3)
+                out = proc.stdout.read() if proc.stdout else ""
+                t_err.join(timeout=2)
+                if timed_out:
+                    print(f"[TIMEOUT] {label} exceeded {run_timeout:.0f}s err={err_tail}", flush=True)
+                    continue
+                if proc.returncode != 0 or not out.strip():
+                    print(f"[FAIL] {label} rc={proc.returncode} err={err_tail}", flush=True)
+                    continue
+                rep = json.loads(out.strip().splitlines()[-1])
+                dec_avg = round(sum(x["dec"] for x in dmon_samples) / len(dmon_samples), 2) if dmon_samples else None
+                sm_avg = round(sum(x["sm"] for x in dmon_samples) / len(dmon_samples), 2) if dmon_samples else None
+
+                full = {
+                    "label": label,
+                    "gpu_idle_dec_pct": idle_dec,
+                    "gpu_idle_vram_mb": idle_vram,
+                    "gpu_dec_pct_avg": dec_avg,
+                    "gpu_sm_pct_avg": sm_avg,
+                    "gpu_vram_mb_max": vram_max,
+                    "writer_cpu_pct": w_cpu,
+                    "writer_pss_kb_max": w_pss_max,
+                    "ffmpeg_pss_total_kb_max": ff_pss_total_max,
+                    "scale": rep,
+                }
+                rid = insert_run(
+                    conn,
+                    ts_utc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                    stage="phase3_scale_decode",
+                    label=label,
+                    raw_obj=full,
+                    camera_index=None,
+                    codec=codec,
+                    backend=backend,
+                    consumers=n_streams,
+                    duration_sec=args.measure_sec,
+                )
+                conn.commit()
+                print(
+                    f"[SAVED #{rid}] {label} | agg_fps={rep.get('aggregate_decode_fps')} "
+                    f"dec_gpu={dec_avg}% vram={vram_max}MB ff_pss_total={ff_pss_total_max}KB "
+                    f"push_p50={rep.get('push_packet_us_p50')}us e2e_p50={rep.get('decode_e2e_us_p50')}us "
+                    f"err={rep.get('errors')}",
+                    flush=True,
+                )
+    finally:
+        if tmp_file is not None and tmp_file.exists():
+            tmp_file.unlink()
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="HydraCore Unified SQLite Benchmark CLI")
     parser.add_argument("--db", default=str(DB_DEFAULT))
@@ -451,6 +616,19 @@ def main() -> None:
     p_dec.add_argument("--warmup-sec", type=float, default=5.0)
     p_dec.add_argument("--measure-sec", type=float, default=20.0)
     p_dec.set_defaults(func=cmd_decode)
+
+    p_sc = sub.add_parser("scale")
+    p_sc.add_argument("--input", default="")
+    p_sc.add_argument("--codec", default="h264")
+    p_sc.add_argument("--width", type=int, default=2688)
+    p_sc.add_argument("--height", type=int, default=1520)
+    p_sc.add_argument("--fps", type=float, default=15.0)
+    p_sc.add_argument("--streams", default="1,4,8,12")
+    p_sc.add_argument("--backends", default="software,cuvid")
+    p_sc.add_argument("--binary", default="target/release/examples/stage_scale_decode")
+    p_sc.add_argument("--warmup-sec", type=float, default=3.0)
+    p_sc.add_argument("--measure-sec", type=float, default=15.0)
+    p_sc.set_defaults(func=cmd_scale)
 
     args = parser.parse_args()
     args.func(args)
