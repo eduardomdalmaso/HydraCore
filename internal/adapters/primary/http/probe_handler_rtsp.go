@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/exec"
@@ -168,9 +169,20 @@ func (h *Handler) probeRTSP(w http.ResponseWriter, req StreamProbeRequest) {
 		})
 		return
 	}
+	targetScheme := strings.ToLower(parsedTarget.Scheme)
 	targetHost := parsedTarget.Hostname()
 	if targetHost == "" {
 		targetHost = host
+	}
+	if targetScheme == "rtsps" {
+		if _, err := netip.ParseAddr(targetHost); err != nil {
+			w.WriteHeader(http.StatusForbidden)
+			_ = json.NewEncoder(w).Encode(StreamProbeResponse{
+				Online: false,
+				Error:  "rtsps requer endereço IP literal no probe",
+			})
+			return
+		}
 	}
 	validatedAddrs, ssrfErr := netguard.MustDefaultPolicy().ResolveAndValidate(context.Background(), targetHost)
 	if ssrfErr != nil || len(validatedAddrs) == 0 {
@@ -268,9 +280,9 @@ func (h *Handler) probeRTSP(w http.ResponseWriter, req StreamProbeRequest) {
 		return
 	}
 
-	// Priority 2: FFmpeg Fallback (protocol whitelist restricted to RTSP transport)
+	// Priority 2: FFmpeg Fallback (protocol whitelist restricted to RTSP/TLS transport)
 	ffmpegBin := proc.GetFFmpegPath()
-	snapCmd := exec.Command(ffmpegBin, "-protocol_whitelist", "tcp,udp,rtp,rtsp,rtsps", "-rtsp_transport", "tcp", "-timeout", "4000000",
+	snapCmd := exec.Command(ffmpegBin, "-protocol_whitelist", "tcp,udp,rtp,rtsp,rtsps,tls", "-rtsp_transport", "tcp", "-timeout", "4000000",
 		"-i", targetURL, "-update", "1", "-frames:v", "1", "-q:v", "2", "-y", tmpFile)
 	proc.SetHideWindow(snapCmd)
 	out, errCmd := snapCmd.CombinedOutput()

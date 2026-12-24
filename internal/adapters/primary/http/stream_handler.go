@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -120,7 +121,12 @@ func (h *Handler) handleStreams(w http.ResponseWriter, r *http.Request) {
 		}
 		if !strings.HasPrefix(st.SourceURL, "synthetic://") {
 			if u, err := url.Parse(st.SourceURL); err == nil && (u.Scheme == "rtsp" || u.Scheme == "rtsps" || u.Scheme == "http" || u.Scheme == "https") {
-				if _, err := netguard.MustDefaultPolicy().ResolveAndValidate(r.Context(), u.Hostname()); err != nil {
+				ip, parseErr := netip.ParseAddr(u.Hostname())
+				if parseErr != nil {
+					http.Error(w, `{"error":"source_url must use a literal IP address (hostnames not allowed)"}`, http.StatusForbidden)
+					return
+				}
+				if err := netguard.MustDefaultPolicy().CheckAddr(ip); err != nil {
 					http.Error(w, `{"error":"source_url blocked by SSRF policy"}`, http.StatusForbidden)
 					return
 				}
