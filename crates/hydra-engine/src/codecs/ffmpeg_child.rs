@@ -99,6 +99,10 @@ impl RunningChild {
             }
         });
         let (tx, rx) = bounded::<Vec<u8>>(STDOUT_CHANNEL_CAP);
+        // INVARIANT: Never replace tx.send with silent try_send drop here.
+        // FFmpeg rawvideo stdout carries no frame headers/timestamps; matching relies on
+        // strict positional lockstep with `TimestampTracker`. Dropping a single frame
+        // here would permanently shift PTS/DTS for all subsequent frames until epoch reset.
         let stdout_thread = thread::spawn(move || {
             loop {
                 let mut frame = vec![0u8; frame_bytes];

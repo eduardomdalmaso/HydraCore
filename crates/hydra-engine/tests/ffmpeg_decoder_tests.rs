@@ -5,7 +5,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use hydra_engine::codecs::ffmpeg_decoder::FfmpegDecoder;
-use hydra_engine::codecs::ffmpeg_policy::DecoderBackendPolicy;
+use hydra_engine::codecs::ffmpeg_policy::{
+    active_cuvid_sessions, resolve_backend_with_budget, CuvidBudget, DecoderBackendPolicy,
+};
 use hydra_engine::codecs::ffmpeg_stderr::{StderrRing, MAX_STDERR_BYTES};
 use hydra_engine::codecs::ffmpeg_timestamp::TimestampTracker;
 use hydra_engine::codecs::{CodecAdapter, DecoderBackendKind, DecoderConfig};
@@ -83,6 +85,62 @@ fn test_ffmpeg_software_decodes_real_h264_bframes_and_flushes() {
     assert_eq!(frames[0].data.len(), expected_len);
     assert_eq!(frames[0].pts, 90_000);
     assert_eq!(frames[0].dts, 84_000);
+}
+
+#[test]
+fn test_ffmpeg_cuvid_budget_and_vram_fallback() {
+    let before = active_cuvid_sessions();
+    let low_vram_budget = CuvidBudget {
+        max_sessions: before + 2,
+        min_free_vram_mb: 2048,
+    };
+    let (sel_low, lease_low) = resolve_backend_with_budget(
+        DecoderBackendPolicy::Auto,
+        CodecKind::H264,
+        "ffmpeg",
+        low_vram_budget,
+        Some(512),
+    )
+    .unwrap();
+    if sel_low.fallback_reason.as_deref().unwrap_or("").contains("VRAM") {
+        assert_eq!(sel_low.kind, DecoderBackendKind::FfmpegSoftware);
+        assert!(lease_low.is_none());
+    }
+
+    // Session cap test: acquire 1 lease if GPU/CUVID is present; second call must fall back.
+    let tight = CuvidBudget {
+        max_sessions: before + 1,
+        min_free_vram_mb: 0,
+    };
+    let (s1, l1) = resolve_backend_with_budget(
+        DecoderBackendPolicy::Auto,
+        CodecKind::H264,
+        "ffmpeg",
+        tight,
+        Some(16_384),
+    )
+    .unwrap();
+    if s1.kind == DecoderBackendKind::FfmpegCuvid {
+        assert!(l1.is_some());
+        assert_eq!(active_cuvid_sessions(), before + 1);
+        let (s2, l2) = resolve_backend_with_budget(
+            DecoderBackendPolicy::Auto,
+            CodecKind::H264,
+            "ffmpeg",
+            tight,
+            Some(16_384),
+        )
+        .unwrap();
+        assert_eq!(s2.kind, DecoderBackendKind::FfmpegSoftware);
+        assert!(l2.is_none());
+        assert!(
+            s2.fallback_reason.as_deref().unwrap_or("").contains("session budget"),
+            "unexpected fallback reason: {:?}",
+            s2.fallback_reason
+        );
+        drop(l1);
+        assert_eq!(active_cuvid_sessions(), before);
+    }
 }
 
 #[test]

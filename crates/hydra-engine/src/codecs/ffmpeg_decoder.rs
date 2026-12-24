@@ -7,7 +7,10 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{TryRecvError, TrySendError};
 
 use crate::codecs::ffmpeg_child::RunningChild;
-use crate::codecs::ffmpeg_policy::{find_ffmpeg_bin, resolve_backend, BackendSelection, DecoderBackendPolicy};
+use crate::codecs::ffmpeg_policy::{
+    find_ffmpeg_bin, query_gpu_free_vram_mb, resolve_backend_with_budget, BackendSelection,
+    CuvidBudget, CuvidSessionLease, DecoderBackendPolicy,
+};
 use crate::codecs::ffmpeg_timestamp::TimestampTracker;
 use crate::codecs::{
     CodecAdapter, CodecError, DecoderBackendKind, DecoderCapabilities, DecoderConfig, RawDecodedFrame,
@@ -22,6 +25,7 @@ pub struct FfmpegDecoder {
     ffmpeg_bin: String,
     policy: DecoderBackendPolicy,
     selection: Option<BackendSelection>,
+    cuvid_lease: Option<CuvidSessionLease>,
     config: Option<DecoderConfig>,
     proc: Option<RunningChild>,
     stamps: TimestampTracker,
@@ -47,6 +51,7 @@ impl FfmpegDecoder {
             ffmpeg_bin,
             policy,
             selection: None,
+            cuvid_lease: None,
             config: None,
             proc: None,
             stamps: TimestampTracker::default(),
@@ -209,7 +214,15 @@ impl CodecAdapter for FfmpegDecoder {
             return Err(CodecError::InvalidBitstream("frame size out of bounds".into()));
         }
 
-        let selection = resolve_backend(self.policy, cfg.codec, &self.ffmpeg_bin)?;
+        // Release any previous CUVID lease before requesting a new one on reconfigure.
+        self.cuvid_lease = None;
+        let (selection, lease) = resolve_backend_with_budget(
+            self.policy,
+            cfg.codec,
+            &self.ffmpeg_bin,
+            CuvidBudget::default(),
+            query_gpu_free_vram_mb(),
+        )?;
         if let Some(mut old) = self.proc.take() {
             old.shutdown();
         }
@@ -218,6 +231,7 @@ impl CodecAdapter for FfmpegDecoder {
         self.stride = stride;
         self.frame_bytes = frame_bytes;
         self.selection = Some(selection);
+        self.cuvid_lease = lease;
         self.config = Some(cfg.clone());
         self.awaiting_keyframe = true;
         self.sent_extradata = false;
