@@ -24,10 +24,15 @@ type RustProbeResult struct {
 
 func getHydraEnginePath() string {
 	candidates := []string{
+		filepath.Join("bin", "hydra-engine"),
+		filepath.Join("target", "release", "hydra-engine"),
+		filepath.Join("target", "debug", "hydra-engine"),
 		filepath.Join("bin", "hydra-engine.exe"),
 		filepath.Join("target", "release", "hydra-engine.exe"),
 		filepath.Join("target", "debug", "hydra-engine.exe"),
+		"hydra-engine",
 		"hydra-engine.exe",
+		filepath.Join("..", "bin", "hydra-engine"),
 		filepath.Join("..", "bin", "hydra-engine.exe"),
 	}
 	for _, p := range candidates {
@@ -35,7 +40,7 @@ func getHydraEnginePath() string {
 			return p
 		}
 	}
-	return "hydra-engine.exe"
+	return "hydra-engine"
 }
 
 // ProbeRTSPNativeRust executes hydra-engine probe using pure Rust retina RTSP client

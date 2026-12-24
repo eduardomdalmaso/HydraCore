@@ -80,3 +80,10 @@ vezha_api_documentation.md:Zone.Identifier
 vezha_rtsp_funcionais.txt
 vezha_rtsp_simultaneas.txt
 tools/hud_monitor/app.py
+
+# graft's local graph cache — regenerable, not committed (run `graft build`).
+/graft/
+
+# Local private camera URLs for benchmarking (NEVER commit/push)
+benchmarks/*.local.txt
+benchmarks/*.local.json

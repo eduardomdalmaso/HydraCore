@@ -1,5 +1,6 @@
 pub mod bind_policy;
 pub mod codecs;
+pub mod control_api;
 pub mod frame;
 pub mod media;
 pub mod registry;

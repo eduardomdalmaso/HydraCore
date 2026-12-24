@@ -1,0 +1,243 @@
+"""
+HydraStream Python SDK — SHM v2 Reader (Reader Pin/Refcount protocol).
+
+Respects the exact binary layout of `crates/hydra-engine/src/shm_v2/mod.rs`:
+- Global header (64 bytes, 64-byte aligned): magic, version=2, width, height, format_id,
+  stride, slot_count, slot_size, write_seq, notify_seq, state, stream_epoch, generation, latest_slot.
+- Slot header (64 bytes, 64-byte aligned): slot_seq, pin_count, slot_state, pts, dts,
+  tb_num, tb_den, timestamp_us, payload_size, flags, generation_and_epoch.
+
+NOTE (ARM64): Pure Python mmap + struct does not expose strict C11/Rust Acquire/Release fences.
+It is intended for x86_64 TSO validation; ARM64/Jetson deployments should wrap slot pin/unpin
+in a small C/ctypes or PyO3 extension using _Atomic / std::sync::atomic.
+"""
+
+from __future__ import annotations
+
+import mmap
+import os
+import struct
+import time
+from dataclasses import dataclass
+from typing import Generator, Optional, Tuple
+
+HYDRA_MAGIC = 0x48594452  # "HYDR"
+HYDRA_SHM_V2_VERSION = 2
+
+SHM_STATE_OPEN = 0
+SHM_STATE_CLOSING = 1
+SHM_STATE_CLOSED = 2
+
+SLOT_FREE = 0
+SLOT_WRITING = 1
+SLOT_READY = 2
+
+FLAG_DISCONTINUITY = 1 << 0
+FLAG_KEYFRAME = 1 << 1
+
+GLOBAL_HEADER_SIZE = 64
+SLOT_HEADER_SIZE = 64
+
+_GLOBAL_FMT = "<IIIIIIIIQIIQII"  # 64 bytes exact
+_SLOT_FMT = "<QIIqqIIQIIQ"       # 64 bytes exact
+
+
+class ShmV2ClosedError(RuntimeError):
+    """Raised when the SHM v2 ring buffer transitions to CLOSED."""
+
+
+class ShmV2GenerationChanged(RuntimeError):
+    """Raised when a reader detects a pipeline generation rollover."""
+
+
+@dataclass
+class FrameV2Meta:
+    seq: int
+    pts: int
+    dts: int
+    tb_num: int
+    tb_den: int
+    timestamp_us: int
+    width: int
+    height: int
+    format_id: int
+    stride: int
+    payload_size: int
+    flags: int
+    generation: int
+    stream_epoch: int
+
+
+@dataclass
+class ReaderMetrics:
+    frames_received: int = 0
+    frames_dropped: int = 0
+    pin_retries: int = 0
+    last_read_latency_ms: float = 0.0
+    discontinuities: int = 0
+
+
+class ShmV2Reader:
+    """Backend-agnostic Python reader for HydraFrame SHM v2 using slot pin/refcount."""
+
+    def __init__(self, shm_key: str, path: Optional[str] = None):
+        self.shm_key = shm_key
+        if path is not None:
+            self.shm_path = path
+        else:
+            candidate = f"/dev/shm/hydra_v2_{shm_key}"
+            if os.path.exists(candidate):
+                self.shm_path = candidate
+            else:
+                self.shm_path = os.path.join(os.environ.get("TMPDIR", "/tmp"), f"hydra_v2_{shm_key}")
+
+        self._file = open(self.shm_path, "r+b")
+        self._mmap = mmap.mmap(self._file.fileno(), 0, access=mmap.ACCESS_WRITE)
+
+        (
+            magic,
+            version,
+            self.width,
+            self.height,
+            self.format_id,
+            self.stride,
+            self.slot_count,
+            self.slot_size,
+            _write_seq,
+            _notify_seq,
+            _state,
+            _epoch,
+            self.generation,
+            _latest_slot,
+        ) = struct.unpack_from(_GLOBAL_FMT, self._mmap, 0)
+
+        if magic != HYDRA_MAGIC or version != HYDRA_SHM_V2_VERSION:
+            self.close()
+            raise ValueError(f"Invalid SHM v2 header: magic={hex(magic)} version={version}")
+
+        self.last_seq = 0
+        self.metrics = ReaderMetrics()
+
+    def _pin_slot(self, pin_offset: int) -> None:
+        (cur,) = struct.unpack_from("<I", self._mmap, pin_offset)
+        struct.pack_into("<I", self._mmap, pin_offset, cur + 1)
+
+    def _unpin_slot(self, pin_offset: int) -> None:
+        (cur,) = struct.unpack_from("<I", self._mmap, pin_offset)
+        if cur > 0:
+            struct.pack_into("<I", self._mmap, pin_offset, cur - 1)
+
+    def read_latest(self) -> Optional[Tuple[FrameV2Meta, bytes]]:
+        """Reads the latest READY frame safely under a slot pin, returning (meta, bytes) or None."""
+        t0 = time.perf_counter()
+        state = struct.unpack_from("<I", self._mmap, 44)[0]
+        if state == SHM_STATE_CLOSED:
+            raise ShmV2ClosedError(f"SHM v2 '{self.shm_key}' is closed")
+
+        cur_gen = struct.unpack_from("<I", self._mmap, 56)[0]
+        if cur_gen != self.generation:
+            raise ShmV2GenerationChanged(f"generation changed {self.generation} -> {cur_gen}")
+
+        write_seq = struct.unpack_from("<Q", self._mmap, 32)[0]
+        if write_seq == 0 or write_seq <= self.last_seq:
+            return None
+
+        if self.last_seq > 0 and (write_seq - self.last_seq) > self.slot_count:
+            self.metrics.frames_dropped += (write_seq - self.last_seq) - self.slot_count
+
+        for _ in range(3):
+            idx = struct.unpack_from("<I", self._mmap, 60)[0]
+            if idx >= self.slot_count:
+                self.metrics.pin_retries += 1
+                continue
+            slot_off = GLOBAL_HEADER_SIZE + idx * self.slot_size
+            pin_off = slot_off + 8
+            self._pin_slot(pin_off)
+            try:
+                (
+                    slot_seq,
+                    _pin_count,
+                    slot_state,
+                    pts,
+                    dts,
+                    tb_num,
+                    tb_den,
+                    timestamp_us,
+                    payload_size,
+                    flags,
+                    gen_and_epoch,
+                ) = struct.unpack_from(_SLOT_FMT, self._mmap, slot_off)
+
+                if slot_state != SLOT_READY or slot_seq == 0 or slot_seq <= self.last_seq:
+                    self.metrics.pin_retries += 1
+                    continue
+                if payload_size > (self.slot_size - SLOT_HEADER_SIZE):
+                    raise ValueError(f"Invalid payload_size {payload_size} > slot capacity")
+
+                start = slot_off + SLOT_HEADER_SIZE
+                data = bytes(self._mmap[start : start + payload_size])
+
+                if struct.unpack_from("<I", self._mmap, 44)[0] == SHM_STATE_CLOSED:
+                    raise ShmV2ClosedError(f"SHM v2 '{self.shm_key}' closed during read")
+
+                slot_gen = (gen_and_epoch >> 32) & 0xFFFFFFFF
+                slot_epoch = gen_and_epoch & 0xFFFFFFFF
+                if slot_gen != self.generation:
+                    raise ShmV2GenerationChanged(f"slot generation {slot_gen} != {self.generation}")
+
+                self.last_seq = slot_seq
+                self.metrics.frames_received += 1
+                if flags & FLAG_DISCONTINUITY:
+                    self.metrics.discontinuities += 1
+                self.metrics.last_read_latency_ms = (time.perf_counter() - t0) * 1000.0
+
+                return (
+                    FrameV2Meta(
+                        seq=slot_seq,
+                        pts=pts,
+                        dts=dts,
+                        tb_num=tb_num,
+                        tb_den=tb_den,
+                        timestamp_us=timestamp_us,
+                        width=self.width,
+                        height=self.height,
+                        format_id=self.format_id,
+                        stride=self.stride,
+                        payload_size=payload_size,
+                        flags=flags,
+                        generation=slot_gen,
+                        stream_epoch=slot_epoch,
+                    ),
+                    data,
+                )
+            finally:
+                self._unpin_slot(pin_off)
+
+        return None
+
+    def stream(self, target_fps: float = 30.0) -> Generator[Tuple[FrameV2Meta, bytes], None, None]:
+        """Yields frames throttled to an independent consumer target_fps."""
+        min_interval = 1.0 / max(target_fps, 0.1)
+        last_yield = 0.0
+        while True:
+            now = time.monotonic()
+            if now - last_yield >= min_interval:
+                res = self.read_latest()
+                if res is not None:
+                    last_yield = now
+                    yield res
+            time.sleep(0.001)
+
+    def close(self) -> None:
+        if getattr(self, "_mmap", None):
+            self._mmap.close()
+            self._mmap = None
+        if getattr(self, "_file", None):
+            self._file.close()
+            self._file = None
+
+    def __enter__(self) -> "ShmV2Reader":
+        return self
+
+    def __exit__(self, *_args) -> None:
+        self.close()

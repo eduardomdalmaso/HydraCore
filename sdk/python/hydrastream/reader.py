@@ -3,10 +3,11 @@ HydraStream Python Zero-Copy Shared Memory SDK
 Directly maps POSIX shared memory ring buffer into NumPy ndarray.
 """
 
-import os
 import mmap
+import os
 import struct
 import time
+import warnings
 from typing import Optional, Tuple, Generator
 import numpy as np
 
@@ -16,9 +17,15 @@ SLOT_HEADER_SIZE = 64
 
 
 class StreamConsumer:
-    """Zero-Copy POSIX Shared Memory Consumer for HydraStream."""
+    """Deprecated SHM v1 Consumer. Prefer `hydrastream.reader_v2.ShmV2Reader`."""
 
     def __init__(self, stream_id: str):
+        warnings.warn(
+            "StreamConsumer (SHM v1) is deprecated and will be removed after Marco 3; "
+            "use hydrastream.reader_v2.ShmV2Reader for pin/refcount safety and PTS/DTS metadata.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         self.stream_id = stream_id
         self.shm_path = f"/dev/shm/hydra_{stream_id}"
         if not os.path.exists(self.shm_path):
