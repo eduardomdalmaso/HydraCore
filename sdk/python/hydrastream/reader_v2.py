@@ -14,12 +14,38 @@ in a small C/ctypes or PyO3 extension using _Atomic / std::sync::atomic.
 
 from __future__ import annotations
 
+import ctypes
 import mmap
 import os
 import struct
 import time
 from dataclasses import dataclass
 from typing import Generator, Optional, Tuple
+
+_ATOMIC_SO_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_shm_atomic.so")
+_MAX_PINS = 1024
+_HYDRA_OK = 0
+
+
+def _load_atomic_lib() -> ctypes.CDLL:
+    if not os.path.exists(_ATOMIC_SO_PATH):
+        raise RuntimeError(
+            f"Required atomic helper not found at {_ATOMIC_SO_PATH}. "
+            "Build it with: gcc -O3 -shared -fPIC sdk/python/hydrastream/_shm_atomic.c -o sdk/python/hydrastream/_shm_atomic.so"
+        )
+    lib = ctypes.CDLL(_ATOMIC_SO_PATH)
+    lib.hydra_pin_slot.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    lib.hydra_pin_slot.restype = ctypes.c_int
+    lib.hydra_unpin_slot.argtypes = [ctypes.c_void_p]
+    lib.hydra_unpin_slot.restype = ctypes.c_int
+    lib.hydra_load_u32_acq.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+    lib.hydra_load_u32_acq.restype = ctypes.c_int
+    lib.hydra_load_u64_acq.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint64)]
+    lib.hydra_load_u64_acq.restype = ctypes.c_int
+    return lib
+
+
+_ATOMIC_LIB = _load_atomic_lib()
 
 HYDRA_MAGIC = 0x48594452  # "HYDR"
 HYDRA_SHM_V2_VERSION = 2
@@ -115,26 +141,48 @@ class ShmV2Reader:
             self.close()
             raise ValueError(f"Invalid SHM v2 header: magic={hex(magic)} version={version}")
 
+        self._base_ref = ctypes.c_char.from_buffer(self._mmap)
+        self._base_addr = ctypes.addressof(self._base_ref)
+        self._mmap_len = len(self._mmap)
         self.last_seq = 0
         self.metrics = ReaderMetrics()
 
     def _pin_slot(self, pin_offset: int) -> None:
-        (cur,) = struct.unpack_from("<I", self._mmap, pin_offset)
-        struct.pack_into("<I", self._mmap, pin_offset, cur + 1)
+        if pin_offset < 0 or pin_offset + 4 > self._mmap_len:
+            raise ValueError(f"pin_offset out of bounds: {pin_offset}")
+        rc = _ATOMIC_LIB.hydra_pin_slot(self._base_addr + pin_offset, _MAX_PINS)
+        if rc != _HYDRA_OK:
+            raise RuntimeError(f"hydra_pin_slot failed (rc={rc}) at offset {pin_offset}")
 
     def _unpin_slot(self, pin_offset: int) -> None:
-        (cur,) = struct.unpack_from("<I", self._mmap, pin_offset)
-        if cur > 0:
-            struct.pack_into("<I", self._mmap, pin_offset, cur - 1)
+        if pin_offset < 0 or pin_offset + 4 > self._mmap_len:
+            raise ValueError(f"pin_offset out of bounds: {pin_offset}")
+        rc = _ATOMIC_LIB.hydra_unpin_slot(self._base_addr + pin_offset)
+        if rc != _HYDRA_OK:
+            raise RuntimeError(f"hydra_unpin_slot failed (rc={rc}) at offset {pin_offset}")
+
+    def _load_u32_acq(self, offset: int) -> int:
+        val = ctypes.c_uint32(0)
+        rc = _ATOMIC_LIB.hydra_load_u32_acq(self._base_addr + offset, ctypes.byref(val))
+        if rc != _HYDRA_OK:
+            raise RuntimeError(f"hydra_load_u32_acq failed (rc={rc}) at offset {offset}")
+        return val.value
+
+    def _load_u64_acq(self, offset: int) -> int:
+        val = ctypes.c_uint64(0)
+        rc = _ATOMIC_LIB.hydra_load_u64_acq(self._base_addr + offset, ctypes.byref(val))
+        if rc != _HYDRA_OK:
+            raise RuntimeError(f"hydra_load_u64_acq failed (rc={rc}) at offset {offset}")
+        return val.value
 
     def read_latest(self) -> Optional[Tuple[FrameV2Meta, bytes]]:
         """Reads the latest READY frame safely under a slot pin, returning (meta, bytes) or None."""
         t0 = time.perf_counter()
-        state = struct.unpack_from("<I", self._mmap, 44)[0]
+        state = self._load_u32_acq(44)
         if state == SHM_STATE_CLOSED:
             raise ShmV2ClosedError(f"SHM v2 '{self.shm_key}' is closed")
 
-        cur_gen = struct.unpack_from("<I", self._mmap, 56)[0]
+        cur_gen = self._load_u32_acq(56)
         if cur_gen != self.generation:
             raise ShmV2GenerationChanged(f"generation changed {self.generation} -> {cur_gen}")
 
@@ -229,6 +277,8 @@ class ShmV2Reader:
             time.sleep(0.001)
 
     def close(self) -> None:
+        if getattr(self, "_base_ref", None) is not None:
+            self._base_ref = None
         if getattr(self, "_mmap", None):
             self._mmap.close()
             self._mmap = None
