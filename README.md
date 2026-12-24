@@ -172,6 +172,26 @@ Measured over 20s steady-state after 5s warm-up (`CLOCK_MONOTONIC`) on **RTX 509
 > - **Circular pipe deadlock fixed:** Running `FfmpegCuvid` initially deadlocked when `stdin.write_all` ran synchronously with a blocking `stdout_thread` channel (`bounded(8)`). Moving `stdin` to a dedicated thread (`bounded(32)`), draining `stdout_rx` while `stdin_tx` is full, and dropping both channel endpoints before `join()` in `shutdown()` resolved all 12/12 runs with zero drops.
 > - **Harness note:** `writer_cpu_pct` was omitted from this table because `bench.py` sampled `/proc/<pid>/stat` after process exit (producing negative values); fixed in `benchmarks/bench.py` for future runs.
 
+### Phase 3 — Local Multi-Camera Scale (`4MP H.264 2688×1520 @ 15 FPS`, Runs `#65–#72`)
+
+Local Annex-B streams (`1 → 12` concurrent `FfmpegDecoder` instances, 3s warm-up + 15s steady-state, **0 errors, 0 crashes, 0 timeouts**). Every CUVID run stayed strictly on `FfmpegCuvid` (`fallback_reason = None`):
+
+| Backend | Streams | Agg FPS | `dec%` (NVDEC) | VRAM Delta | Host `ff_pss` | `W_CPU` | `push_packet_us` `p50` | True `decode_e2e_us` `p50` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `FfmpegSoftware` | 1 | `16.67` | `0.0%` | `-7 MB` | `431.6 MB` | `1.74%` | `8 µs` | `1,400 ms` |
+| `FfmpegSoftware` | 4 | `66.53` | `0.0%` | `+31 MB` | `1,650.2 MB` | `15.90%` | `10 µs` | `1,400 ms` |
+| `FfmpegSoftware` | 8 | `132.53` | `0.0%` | `+64 MB` | `3,356.8 MB` | `38.11%` | `12 µs` | `1,533 ms` |
+| `FfmpegSoftware` | 12 | `199.53` | `0.0%` | `+81 MB` | **`4,800.5 MB`** | **`63.42%`** | `24 µs` | **`1,467 ms`** |
+| **`FfmpegCuvid`** | 1 | `17.27` | `0.68%` | `+648 MB` | `324.7 MB` | `1.60%` | `8 µs` | `800 ms` |
+| **`FfmpegCuvid`** | 4 | `69.40` | `3.95%` | `+2,324 MB` | `1,228.9 MB` | `15.56%` | `9 µs` | `733 ms` |
+| **`FfmpegCuvid`** | 8 | `138.33` | `3.16%` | `+4,594 MB` | `2,479.3 MB` | `47.99%` | `11 µs` | `733 ms` |
+| **`FfmpegCuvid`** | 12 | **`207.40`** | **`5.85%`** | **`+6,872 MB`** | **`3,734.9 MB`** | **`78.28%`** | `11 µs` | **`800 ms`** |
+
+> **What this proved:**
+> - **First real bottleneck is VRAM per CUDA context, NOT NVDEC silicon:** Each FFmpeg CUVID subprocess consumes **`~573 MB` VRAM** (`+6,872 MB` for 12 streams → `31.0 / 32.0 GB` with 24.1 GB already used elsewhere), while NVDEC silicon is only **`5.85%`**. That motivated the explicit RAII `CuvidBudget` (`HYDRA_MAX_CUVID_SESSIONS` + `HYDRA_MIN_CUVID_FREE_VRAM_MB`) with transparent fallback to Software under `DecoderBackendPolicy::Auto`.
+> - **True `decode_e2e_us` is ~1.8× faster on CUVID (`~733–800 ms` vs `~1.40–1.53 s` `p50`)**, confirming why `push_packet_us` (`8–24 µs`) must never be conflated with real packet-in → same-frame-out decode latency.
+> - **Host RAM savings scale linearly:** At 12 streams, CUVID saves **`~1.07 GB`** of FFmpeg host `PSS` (`3,735 MB` vs `4,801 MB`).
+
 <details>
 <summary><strong>Historical Benchmarks (Legacy v4 / v5 / v6 — HydraStream)</strong></summary>
 
