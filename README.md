@@ -156,7 +156,7 @@ Measured over 180s (`2,700/2,700` frames, `15.00 FPS`, `0` RTP loss): comparing 
 
 Measured over 20s steady-state after 5s warm-up (`CLOCK_MONOTONIC`) on **RTX 5090** (baseline idle VRAM `~24.1 GB`, `dec% = 0.0%`). All **12/12 runs** completed with **`0` timeouts, `0` crashes, `0` writer drops, `1` shared decoder**, and **`fallback_reason = None`** on every `FfmpegCuvid` run:
 
-| Camera | Backend | Cons | Ingest / Decoded | FPS | `dec%` (NVDEC) | `ff_pss` | VRAM Max | Latency `p50 / p95 / p99` |
+| Camera | Backend | Cons | Ingest / Decoded | FPS | `dec%` (NVDEC) | `ff_pss` | VRAM Max | `push_packet_us` `p50 / p95 / p99` |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **CAM 1** (H.264 4MP) | `FfmpegSoftware` | 1 / 3 | `300/300` · `300/300` | `15.0` | `0.0%` | `408 / 425 MB` | `24,152 / 24,124 MB` | `579/708/805` · `582/700/861 µs` |
 | **CAM 1** (H.264 4MP) | **`FfmpegCuvid`** | 1 / 3 | `300/300` · `300/300` | `15.0` | **`0.54 / 1.04%`** | **`313 / 319 MB`** | `24,708 / 24,685 MB` | **`359/515/632` · `334/505/580 µs`** |
@@ -166,8 +166,9 @@ Measured over 20s steady-state after 5s warm-up (`CLOCK_MONOTONIC`) on **RTX 509
 | **CAM 5** (H.264 720p) | **`FfmpegCuvid`** | 1 / 3 | `300/300` · `300/300` | `15.0` | `0.0%` | `182 / 182 MB` | `24,606 / 24,606 MB` | `63/82/106` · `61/81/102 µs` |
 
 > **Key takeaways:**
-> - **4MP / 2K streams clearly favor CUVID:** **~1.7× lower `p50` latency** (`359 vs 579 µs` on CAM 1; `305 vs 533 µs` on CAM 2), **~95–190 MB lower FFmpeg RAM (`PSS`)**, and only **0.54–1.04% NVDEC utilization** (`~+550 MB` VRAM for CUDA context).
-> - **720p favors Software for RAM:** CUDA context overhead (`~+532 MB` VRAM, `+45 MB` FFmpeg PSS) outweighs CPU decoding savings at 720p / 15 FPS. On CAM 5 CUVID, `dec% = 0.0%` means the backend was selected and executed cleanly (`fallback_reason = None`), with NVDEC utilization below the 1-second `dmon` sampling resolution rather than proving zero hardware usage.
+> - **Metric definition (`push_packet_us`):** Values above measure **submission latency** (`push_packet`: enqueue to `stdin` + drain ready frames + SHM publish), **not** true packet-in → same-frame-out decode latency. Because FFmpeg runs asynchronously with a DPB, true per-frame `decode_e2e_us` is instrumented separately via `TimestampTracker::InputStamp::enqueued_at`.
+> - **Why 4MP/2K favor CUVID in host RAM while 720p favors Software:** The DPB (Decoded Picture Buffer) scales with `resolution × reference_frames`. At 720p (`~1.38 MB/frame` NV12), the software DPB is small (`136–140 MB` PSS), so fixed CUDA/CUVID context overhead (`~+532 MB` VRAM, `+42–46 MB` PSS) costs more than it saves. At 4MP (`~6.13 MB/frame`) and 2K HEVC (`~5.53 MB/frame`), keeping the DPB on GPU VRAM cuts FFmpeg host PSS from `408–491 MB` down to **`301–319 MB`** and lowers `push_packet_us` `p50` by **~1.7×**.
+> - **720p `dec% = 0.0%` and scaling limit:** On CAM 5 CUVID, `dec% = 0.0%` means the backend executed cleanly (`fallback_reason = None`) with NVDEC utilization below the 1-second `dmon` sampling granularity — not zero hardware usage. At higher camera counts, the bottleneck is expected to hit **GPU→RAM NV12 copy bandwidth / pipe & process overhead** before saturating RTX 5090 NVDEC silicon.
 > - **Circular pipe deadlock fixed:** Running `FfmpegCuvid` initially deadlocked when `stdin.write_all` ran synchronously with a blocking `stdout_thread` channel (`bounded(8)`). Moving `stdin` to a dedicated thread (`bounded(32)`), draining `stdout_rx` while `stdin_tx` is full, and dropping both channel endpoints before `join()` in `shutdown()` resolved all 12/12 runs with zero drops.
 > - **Harness note:** `writer_cpu_pct` was omitted from this table because `bench.py` sampled `/proc/<pid>/stat` after process exit (producing negative values); fixed in `benchmarks/bench.py` for future runs.
 
