@@ -21,7 +21,12 @@ type EmbeddedJetStreamServer struct {
 // and provisions Hydra's default durable JetStream streams (HYDRA_EVENTS, HYDRA_RECORDINGS).
 func StartEmbeddedJetStream(host string, port int, storeDir string) (*EmbeddedJetStreamServer, error) {
 	if host == "" {
-		host = "0.0.0.0"
+		host = "127.0.0.1"
+	}
+	authToken := strings.TrimSpace(os.Getenv("NATS_AUTH_TOKEN"))
+	isLoopback := host == "127.0.0.1" || host == "::1" || strings.EqualFold(host, "localhost")
+	if !isLoopback && authToken == "" {
+		return nil, fmt.Errorf("refusing to bind embedded NATS to non-loopback host %q without NATS_AUTH_TOKEN", host)
 	}
 	if port == 0 {
 		port = 4222
@@ -34,14 +39,15 @@ func StartEmbeddedJetStream(host string, port int, storeDir string) (*EmbeddedJe
 	}
 
 	opts := &natsserver.Options{
-		ServerName: "hydrastream-master-jetstream",
-		Host:       host,
-		Port:       port,
-		JetStream:  true,
-		StoreDir:   storeDir,
-		NoSigs:     true,
-		NoLog:      true,
-		MaxPayload: 8 * 1024 * 1024,
+		ServerName:    "hydrastream-master-jetstream",
+		Host:          host,
+		Port:          port,
+		Authorization: authToken,
+		JetStream:     true,
+		StoreDir:      storeDir,
+		NoSigs:        true,
+		NoLog:         true,
+		MaxPayload:    8 * 1024 * 1024,
 	}
 
 	ns, err := natsserver.NewServer(opts)
@@ -56,7 +62,7 @@ func StartEmbeddedJetStream(host string, port int, storeDir string) (*EmbeddedJe
 	}
 
 	srv := &EmbeddedJetStreamServer{ns: ns}
-	_ = ensureDefaultJetStreamStreams(srv.LocalClientURL())
+	_ = ensureDefaultJetStreamStreams(srv.LocalClientURL(), authToken)
 	return srv, nil
 }
 
@@ -110,8 +116,12 @@ func IsLocalNATSEndpoint(natsURL string) (bool, int) {
 	return local, port
 }
 
-func ensureDefaultJetStreamStreams(clientURL string) error {
-	nc, err := nats.Connect(clientURL, nats.Timeout(2*time.Second))
+func ensureDefaultJetStreamStreams(clientURL, authToken string) error {
+	opts := []nats.Option{nats.Timeout(2 * time.Second)}
+	if authToken != "" {
+		opts = append(opts, nats.Token(authToken))
+	}
+	nc, err := nats.Connect(clientURL, opts...)
 	if err != nil {
 		return err
 	}

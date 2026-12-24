@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"os"
+	"strings"
 	"time"
 
 	"hydrastream/internal/domain"
@@ -25,6 +27,9 @@ func NewStreamNATSPublisher(url string) (*StreamNATSPublisher, error) {
 		nats.ReconnectWait(2 * time.Second),
 		nats.PingInterval(20 * time.Second),
 		nats.MaxPingsOutstanding(3),
+	}
+	if token := strings.TrimSpace(os.Getenv("NATS_AUTH_TOKEN")); token != "" {
+		opts = append(opts, nats.Token(token))
 	}
 
 	nc, err := nats.Connect(url, opts...)

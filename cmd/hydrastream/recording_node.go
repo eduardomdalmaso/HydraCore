@@ -59,13 +59,19 @@ func connectOrStartEmbeddedJetStream(
 			if jsDir == "" {
 				jsDir = filepath.Join("storage", "nats-jetstream")
 			}
-			srv, errSrv := natsAdapter.StartEmbeddedJetStream("0.0.0.0", port, jsDir)
+			bindHost := strings.TrimSpace(os.Getenv("NATS_BIND_HOST"))
+			if bindHost == "" {
+				bindHost = "127.0.0.1"
+			}
+			srv, errSrv := natsAdapter.StartEmbeddedJetStream(bindHost, port, jsDir)
 			if errSrv == nil {
-				log.Printf("🚀 [HydraStream] Embedded NATS JetStream Broker active on nats://0.0.0.0:%d (StoreDir=%s)\n", port, jsDir)
+				log.Printf("🚀 [HydraStream] Embedded NATS JetStream Broker active on nats://%s:%d (StoreDir=%s)\n", bindHost, port, jsDir)
 				if pub2, err2 := natsAdapter.NewStreamNATSPublisher(srv.LocalClientURL()); err2 == nil {
 					return pub2, srv
 				}
 				srv.Close()
+			} else if bindHost != "127.0.0.1" && bindHost != "::1" && !strings.EqualFold(bindHost, "localhost") {
+				log.Fatalf("❌ [FATAL] Embedded NATS refused insecure external bind on %s:%d: %v", bindHost, port, errSrv)
 			} else {
 				log.Printf("⚠️ [HydraStream] Embedded NATS JetStream failed to bind :%d: %v\n", port, errSrv)
 			}
