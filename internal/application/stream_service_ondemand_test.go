@@ -46,6 +46,12 @@ func (s *spyIngestor) ListActiveIngests(_ context.Context) ([]*domain.IngestStat
 	return nil, nil
 }
 
+func (s *spyIngestor) counts() (int, int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.starts, s.stops
+}
+
 var _ ports.StreamIngestor = (*spyIngestor)(nil)
 
 func TestStreamServiceOnDemandAndOneToNFanOut(t *testing.T) {
@@ -65,8 +71,8 @@ func TestStreamServiceOnDemandAndOneToNFanOut(t *testing.T) {
 	if err := svc.RegisterStream(ctx, st); err != nil {
 		t.Fatalf("RegisterStream failed: %v", err)
 	}
-	if ing.starts != 0 {
-		t.Fatalf("expected 0 ingest starts on register (on-demand), got %d", ing.starts)
+	if starts, _ := ing.counts(); starts != 0 {
+		t.Fatalf("expected 0 ingest starts on register (on-demand), got %d", starts)
 	}
 
 	// 1st consumer (mosaic) -> opens 1 upstream ingest
@@ -74,8 +80,8 @@ func TestStreamServiceOnDemandAndOneToNFanOut(t *testing.T) {
 	if err != nil || c1 != 1 {
 		t.Fatalf("expected 1 consumer, got %d (err=%v)", c1, err)
 	}
-	if ing.starts != 1 {
-		t.Fatalf("expected 1 ingest start on 1st consumer, got %d", ing.starts)
+	if starts, _ := ing.counts(); starts != 1 {
+		t.Fatalf("expected 1 ingest start on 1st consumer, got %d", starts)
 	}
 
 	// 2nd consumer (AI analytics) -> reuses same upstream ingest (1-to-N)
@@ -83,8 +89,8 @@ func TestStreamServiceOnDemandAndOneToNFanOut(t *testing.T) {
 	if err != nil || c2 != 2 {
 		t.Fatalf("expected 2 consumers, got %d (err=%v)", c2, err)
 	}
-	if ing.starts != 1 {
-		t.Fatalf("expected still 1 upstream ingest for 2 consumers, got %d", ing.starts)
+	if starts, _ := ing.counts(); starts != 1 {
+		t.Fatalf("expected still 1 upstream ingest for 2 consumers, got %d", starts)
 	}
 
 	// Release mosaic, AI still active -> must keep ingest alive
@@ -93,8 +99,8 @@ func TestStreamServiceOnDemandAndOneToNFanOut(t *testing.T) {
 		t.Fatalf("expected 1 remaining consumer, got %d", rem)
 	}
 	time.Sleep(40 * time.Millisecond)
-	if ing.stops != 0 {
-		t.Fatalf("expected 0 stops while AI consumer is active, got %d", ing.stops)
+	if _, stops := ing.counts(); stops != 0 {
+		t.Fatalf("expected 0 stops while AI consumer is active, got %d", stops)
 	}
 
 	// Release last consumer -> stops after idle grace period
@@ -103,7 +109,7 @@ func TestStreamServiceOnDemandAndOneToNFanOut(t *testing.T) {
 		t.Fatalf("expected 0 remaining consumers, got %d", rem)
 	}
 	time.Sleep(50 * time.Millisecond)
-	if ing.stops != 1 {
-		t.Fatalf("expected 1 stop after last consumer released, got %d", ing.stops)
+	if _, stops := ing.counts(); stops != 1 {
+		t.Fatalf("expected 1 stop after last consumer released, got %d", stops)
 	}
 }
