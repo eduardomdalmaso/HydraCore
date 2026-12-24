@@ -40,6 +40,21 @@ func cloneDevice(d *domain.Device) *domain.Device {
 	return &cp
 }
 
+// Create inserts a new Device under its tenant namespace, returning domain.ErrAlreadyExists on collision.
+func (r *DeviceRepository) Create(_ context.Context, dev *domain.Device) error {
+	if err := dev.Validate(); err != nil {
+		return err
+	}
+	k := deviceKey(dev.TenantID, dev.DeviceID)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, exists := r.devices[k]; exists {
+		return domain.ErrAlreadyExists
+	}
+	r.devices[k] = cloneDevice(dev)
+	return nil
+}
+
 // Save upserts a Device idempotently under its tenant namespace.
 func (r *DeviceRepository) Save(_ context.Context, dev *domain.Device) error {
 	if err := dev.Validate(); err != nil {

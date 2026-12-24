@@ -1,7 +1,6 @@
 package domain
 
 import (
-	"errors"
 	"strings"
 	"time"
 )
@@ -64,16 +63,34 @@ type Device struct {
 // Validate checks domain invariants for a managed Device.
 func (d *Device) Validate() error {
 	if strings.TrimSpace(d.DeviceID) == "" {
-		return errors.New("device_id is required")
+		return ErrInvalidDevice
 	}
 	if strings.TrimSpace(d.TenantID) == "" {
-		return errors.New("tenant_id is required")
+		return ErrInvalidDevice
 	}
 	if d.Kind == "" {
 		d.Kind = DeviceKindONVIF
 	}
 	if d.Kind != DeviceKindONVIF && d.Kind != DeviceKindManual {
-		return errors.New("kind must be onvif or manual")
+		return ErrInvalidDevice
+	}
+	if d.Kind == DeviceKindONVIF {
+		if strings.TrimSpace(d.XAddr) == "" {
+			return ErrInvalidDevice
+		}
+		if HasEmbeddedCredentials(d.XAddr) {
+			return ErrEndpointHasCredentials
+		}
+	}
+	seenTokens := make(map[string]struct{}, len(d.Profiles))
+	for _, p := range d.Profiles {
+		if strings.TrimSpace(p.Token) == "" {
+			return ErrInvalidDevice
+		}
+		if _, dup := seenTokens[p.Token]; dup {
+			return ErrInvalidDevice
+		}
+		seenTokens[p.Token] = struct{}{}
 	}
 	if d.SnapshotURI != "" {
 		d.SnapshotURI = RedactURLCredentials(d.SnapshotURI)

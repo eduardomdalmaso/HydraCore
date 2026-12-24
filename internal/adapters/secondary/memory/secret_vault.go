@@ -15,12 +15,12 @@ import (
 type secretEntry struct {
 	tenantID string
 	username string
-	secret   string
+	secret   domain.Secret
 }
 
 // MemorySecretVault is a Phase-1 DEVELOPMENT-ONLY in-memory implementation of ports.SecretVault.
 // It provides NO encryption at rest and MUST NOT be used in production deployments.
-// When HYDRA_ENV or APP_ENV is "production", Store returns domain.ErrSecretVaultUnavailable.
+// When HYDRA_ENV, APP_ENV, or GO_ENV is "production", Store returns domain.ErrSecretVaultUnavailable.
 type MemorySecretVault struct {
 	mu      sync.RWMutex
 	entries map[string]secretEntry
@@ -53,7 +53,7 @@ func isProductionEnv() bool {
 }
 
 // Store saves credentials in memory (dev mode only) and returns an opaque CredentialRef.
-func (v *MemorySecretVault) Store(_ context.Context, tenantID, username, secret string) (domain.CredentialRef, error) {
+func (v *MemorySecretVault) Store(_ context.Context, tenantID, username string, secret domain.Secret) (domain.CredentialRef, error) {
 	if !v.devMode {
 		return domain.CredentialRef{}, domain.ErrSecretVaultUnavailable
 	}
@@ -82,7 +82,7 @@ func (v *MemorySecretVault) Store(_ context.Context, tenantID, username, secret 
 
 // Resolve retrieves username and secret for a given tenant and opaque CredentialRef.
 // Never logs resolved values or echoes secrets in error messages.
-func (v *MemorySecretVault) Resolve(_ context.Context, tenantID string, ref domain.CredentialRef) (string, string, error) {
+func (v *MemorySecretVault) Resolve(_ context.Context, tenantID string, ref domain.CredentialRef) (string, domain.Secret, error) {
 	if strings.TrimSpace(ref.CredentialID) == "" {
 		return "", "", domain.ErrSecretNotFound
 	}

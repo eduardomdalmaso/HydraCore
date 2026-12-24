@@ -8,6 +8,7 @@ import (
 
 // MediaSourceRepository persists unified MediaSource definitions (1:N relative to Device).
 type MediaSourceRepository interface {
+	Create(ctx context.Context, src *domain.MediaSource) error
 	Save(ctx context.Context, src *domain.MediaSource) error
 	FindByID(ctx context.Context, tenantID, sourceID string) (*domain.MediaSource, error)
 	ListByTenant(ctx context.Context, tenantID string) ([]*domain.MediaSource, error)

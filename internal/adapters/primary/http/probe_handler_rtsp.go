@@ -1,9 +1,11 @@
 package http
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -14,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"hydrastream/internal/adapters/secondary/netguard"
 	"hydrastream/internal/adapters/secondary/proc"
 	"hydrastream/internal/adapters/secondary/rust"
 )
@@ -119,6 +122,16 @@ func (h *Handler) probeRTSP(w http.ResponseWriter, req StreamProbeRequest) {
 	if port <= 0 {
 		port = 554
 	}
+	if targetURL != "" {
+		if u, err := url.Parse(targetURL); err != nil || (strings.ToLower(u.Scheme) != "rtsp" && strings.ToLower(u.Scheme) != "rtsps") {
+			w.WriteHeader(http.StatusForbidden)
+			_ = json.NewEncoder(w).Encode(StreamProbeResponse{
+				Online: false,
+				Error:  "esquema não permitido no probe RTSP (apenas rtsp/rtsps)",
+			})
+			return
+		}
+	}
 	if host == "" {
 		_ = json.NewEncoder(w).Encode(StreamProbeResponse{
 			Online: false,
@@ -128,6 +141,7 @@ func (h *Handler) probeRTSP(w http.ResponseWriter, req StreamProbeRequest) {
 	}
 
 	if err := isBlockedIPTarget(host); err != nil {
+		w.WriteHeader(http.StatusForbidden)
 		_ = json.NewEncoder(w).Encode(StreamProbeResponse{
 			Online: false,
 			Error:  fmt.Sprintf("Bloqueio de Segurança: %v", err),
@@ -144,17 +158,71 @@ func (h *Handler) probeRTSP(w http.ResponseWriter, req StreamProbeRequest) {
 		}
 	}
 
+	// Enforce strict rtsp/rtsps scheme + single DNS resolution & IP pinning against SSRF/DNS rebinding.
+	parsedTarget, parseErr := url.Parse(targetURL)
+	if parseErr != nil || (strings.ToLower(parsedTarget.Scheme) != "rtsp" && strings.ToLower(parsedTarget.Scheme) != "rtsps") {
+		w.WriteHeader(http.StatusForbidden)
+		_ = json.NewEncoder(w).Encode(StreamProbeResponse{
+			Online: false,
+			Error:  "esquema não permitido no probe RTSP (apenas rtsp/rtsps)",
+		})
+		return
+	}
+	targetHost := parsedTarget.Hostname()
+	if targetHost == "" {
+		targetHost = host
+	}
+	validatedAddrs, ssrfErr := netguard.MustDefaultPolicy().ResolveAndValidate(context.Background(), targetHost)
+	if ssrfErr != nil || len(validatedAddrs) == 0 {
+		w.WriteHeader(http.StatusForbidden)
+		_ = json.NewEncoder(w).Encode(StreamProbeResponse{
+			Online: false,
+			Error:  "alvo bloqueado pela política de segurança de rede (SSRF)",
+		})
+		return
+	}
+	pinnedIP := validatedAddrs[0].String()
+	pinHost := func(raw string) (string, bool) {
+		u, err := url.Parse(raw)
+		if err != nil {
+			return "", false
+		}
+		sc := strings.ToLower(u.Scheme)
+		if sc != "rtsp" && sc != "rtsps" {
+			return "", false
+		}
+		if p := u.Port(); p != "" {
+			u.Host = net.JoinHostPort(pinnedIP, p)
+		} else {
+			u.Host = pinnedIP
+		}
+		return u.String(), true
+	}
+
 	if authUser != "" {
 		targetURL = injectCredsURL(targetURL, authUser, authPass)
 	}
 	targetURL = strings.Replace(targetURL, "%24", "$", -1)
+	if pinned, ok := pinHost(targetURL); ok {
+		targetURL = pinned
+	} else {
+		w.WriteHeader(http.StatusForbidden)
+		_ = json.NewEncoder(w).Encode(StreamProbeResponse{Online: false, Error: "alvo RTSP inválido"})
+		return
+	}
 
 	start := time.Now()
 	tmpFile := filepath.Join("samples", fmt.Sprintf("probe_%d.jpg", time.Now().UnixNano()))
 
 	candidates := []string{targetURL}
 	if !userInsertedURL && host != "" {
-		candidates = candidateRTSPURLsForHost(host, port, authUser, authPass)
+		rawCands := candidateRTSPURLsForHost(pinnedIP, port, authUser, authPass)
+		candidates = candidates[:0]
+		for _, c := range rawCands {
+			if p, ok := pinHost(c); ok {
+				candidates = append(candidates, p)
+			}
+		}
 	}
 
 	// Priority 1: High-Performance Native Rust Retina Client across candidate paths
@@ -200,9 +268,9 @@ func (h *Handler) probeRTSP(w http.ResponseWriter, req StreamProbeRequest) {
 		return
 	}
 
-	// Priority 2: FFmpeg Fallback
+	// Priority 2: FFmpeg Fallback (protocol whitelist restricted to RTSP transport)
 	ffmpegBin := proc.GetFFmpegPath()
-	snapCmd := exec.Command(ffmpegBin, "-rtsp_transport", "tcp", "-timeout", "4000000",
+	snapCmd := exec.Command(ffmpegBin, "-protocol_whitelist", "tcp,udp,rtp,rtsp,rtsps", "-rtsp_transport", "tcp", "-timeout", "4000000",
 		"-i", targetURL, "-update", "1", "-frames:v", "1", "-q:v", "2", "-y", tmpFile)
 	proc.SetHideWindow(snapCmd)
 	out, errCmd := snapCmd.CombinedOutput()

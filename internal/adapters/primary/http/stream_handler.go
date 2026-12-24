@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"hydrastream/internal/adapters/primary/http/middleware"
+	"hydrastream/internal/adapters/secondary/netguard"
 	"hydrastream/internal/domain"
 	"hydrastream/internal/ports"
 )
@@ -117,9 +118,21 @@ func (h *Handler) handleStreams(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, `{"error":"invalid source_url: protocol not allowed"}`, http.StatusBadRequest)
 			return
 		}
+		if !strings.HasPrefix(st.SourceURL, "synthetic://") {
+			if u, err := url.Parse(st.SourceURL); err == nil && (u.Scheme == "rtsp" || u.Scheme == "rtsps" || u.Scheme == "http" || u.Scheme == "https") {
+				if _, err := netguard.MustDefaultPolicy().ResolveAndValidate(r.Context(), u.Hostname()); err != nil {
+					http.Error(w, `{"error":"source_url blocked by SSRF policy"}`, http.StatusForbidden)
+					return
+				}
+			}
+		}
 
 		if st.SubstreamURL != "" && !isValidSourceURL(st.SubstreamURL) {
 			http.Error(w, `{"error":"invalid substream_url: protocol not allowed"}`, http.StatusBadRequest)
+			return
+		}
+		if callerRole != "admin" && callerRole != "operator" && callerRole != "superadmin" && callerRole != "system" {
+			http.Error(w, `{"error":"forbidden: insufficient role permissions"}`, http.StatusForbidden)
 			return
 		}
 

@@ -1,10 +1,12 @@
 package domain
 
 import (
-	"errors"
+	"regexp"
 	"strings"
 	"time"
 )
+
+var validSourceIDRegex = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
 
 // SourceKind identifies how media is transported into HydraCore (protocol, not origin device).
 type SourceKind string
@@ -51,27 +53,45 @@ type MediaSource struct {
 
 // Validate checks domain invariants for a MediaSource.
 func (s *MediaSource) Validate() error {
-	if strings.TrimSpace(s.SourceID) == "" {
-		return errors.New("source_id is required")
+	if !validSourceIDRegex.MatchString(s.SourceID) {
+		return ErrInvalidSource
 	}
 	if strings.TrimSpace(s.TenantID) == "" {
-		return errors.New("tenant_id is required")
+		return ErrInvalidSource
 	}
 	switch s.Kind {
 	case SourceKindRTSP, SourceKindRTMP, SourceKindFile:
 	default:
-		return errors.New("kind must be rtsp, rtmp, or file")
+		return ErrInvalidSource
 	}
-	hasDeviceProfile := strings.TrimSpace(s.DeviceID) != "" && strings.TrimSpace(s.ProfileToken) != ""
+	hasDev := strings.TrimSpace(s.DeviceID) != ""
+	hasProf := strings.TrimSpace(s.ProfileToken) != ""
 	hasEndpoint := strings.TrimSpace(s.Endpoint) != ""
-	if !hasDeviceProfile && !hasEndpoint {
-		return errors.New("either device_id+profile_token or endpoint is required")
+	// Reject half-specified device reference
+	if hasDev != hasProf {
+		return ErrInvalidSource
 	}
-	if HasEmbeddedCredentials(s.Endpoint) {
-		return errors.New("endpoint must not contain embedded credentials; use credential_ref")
+	hasDeviceProfile := hasDev && hasProf
+	// Strict XOR between (DeviceID+ProfileToken) and Endpoint
+	if hasDeviceProfile == hasEndpoint {
+		return ErrInvalidSource
+	}
+	if hasDeviceProfile {
+		if s.Kind != SourceKindRTSP || s.CredentialRef != nil {
+			return ErrInvalidSource
+		}
+	}
+	if hasEndpoint && HasEmbeddedCredentials(s.Endpoint) {
+		return ErrEndpointHasCredentials
+	}
+	if s.Kind == SourceKindFile {
+		clean := strings.TrimPrefix(s.Endpoint, "file://")
+		if strings.HasPrefix(clean, "/") || strings.Contains(clean, "..") {
+			return ErrInvalidSource
+		}
 	}
 	if s.Status == "" {
-		s.Status = SourceStatusOffline
+		s.Status = SourceStatusStopped
 	}
 	return nil
 }

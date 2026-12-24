@@ -124,7 +124,7 @@ func AuthMiddleware(next http.Handler) http.Handler {
 		}
 
 		if tokenStr == "" {
-			if strings.HasPrefix(r.RemoteAddr, "127.0.0.1:") || strings.HasPrefix(r.RemoteAddr, "[::1]:") || strings.HasPrefix(r.RemoteAddr, "localhost:") {
+			if allowLoopbackBypass() && (strings.HasPrefix(r.RemoteAddr, "127.0.0.1:") || strings.HasPrefix(r.RemoteAddr, "[::1]:") || strings.HasPrefix(r.RemoteAddr, "localhost:")) {
 				ctx := WithTenantContext(r.Context(), "default")
 				ctx = WithUserContext(ctx, "local-admin", "superadmin")
 				next.ServeHTTP(w, r.WithContext(ctx))
@@ -150,6 +150,13 @@ func AuthMiddleware(next http.Handler) http.Handler {
 
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
+}
+
+// allowLoopbackBypass permits unauthenticated loopback requests ONLY when explicitly opted in
+// AND HYDRA_ENV is strictly set to "development" (unset env is never treated as development).
+func allowLoopbackBypass() bool {
+	return strings.EqualFold(strings.TrimSpace(os.Getenv("HYDRA_ENV")), "development") &&
+		strings.EqualFold(strings.TrimSpace(os.Getenv("ALLOW_LOCAL_AUTH_BYPASS")), "true")
 }
 
 // RequireRole verifies that the authenticated user possesses one of the required roles.

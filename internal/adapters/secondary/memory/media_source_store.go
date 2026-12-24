@@ -24,6 +24,21 @@ func sourceKey(tenantID, sourceID string) string {
 	return tenantID + "\x00" + sourceID
 }
 
+// Create inserts a new MediaSource under its tenant namespace, returning domain.ErrAlreadyExists on collision.
+func (r *MediaSourceRepository) Create(_ context.Context, src *domain.MediaSource) error {
+	if err := src.Validate(); err != nil {
+		return err
+	}
+	k := sourceKey(src.TenantID, src.SourceID)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, exists := r.sources[k]; exists {
+		return domain.ErrAlreadyExists
+	}
+	r.sources[k] = src.SanitizedCopy()
+	return nil
+}
+
 // Save upserts a MediaSource idempotently under its tenant namespace.
 func (r *MediaSourceRepository) Save(_ context.Context, src *domain.MediaSource) error {
 	if err := src.Validate(); err != nil {

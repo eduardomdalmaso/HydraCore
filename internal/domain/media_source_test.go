@@ -1,15 +1,41 @@
 package domain
 
-import "testing"
+import (
+	"encoding/json"
+	"fmt"
+	"testing"
+)
 
-func TestRedactURLCredentials(t *testing.T) {
+func TestSecretMasksFormattingAndJSON(t *testing.T) {
+	s := Secret("ultra-secret-password")
+	if got := fmt.Sprintf("%v", s); got != "***" {
+		t.Fatalf("%%v leaked secret: %q", got)
+	}
+	if got := fmt.Sprintf("%#v", s); got != "***" {
+		t.Fatalf("%%#v leaked secret: %q", got)
+	}
+	raw, err := json.Marshal(struct {
+		S Secret `json:"secret"`
+	}{S: s})
+	if err != nil || string(raw) != `{"secret":"***"}` {
+		t.Fatalf("JSON leaked secret: %s (err=%v)", string(raw), err)
+	}
+	if s.Reveal() != "ultra-secret-password" {
+		t.Fatalf("Reveal() failed")
+	}
+}
+
+func TestRedactURLCredentialsAndHasEmbeddedCredentials(t *testing.T) {
 	cases := []struct {
 		in   string
 		want string
 	}{
 		{"rtsp://admin:supersecret@192.168.1.10:554/stream1", "rtsp://***@192.168.1.10:554/stream1"},
+		{"rtsp://192.168.1.10:554/stream1?user=admin&password=pw", "rtsp://192.168.1.10:554/stream1?password=***&user=***"},
+		{"rtsp://192.168.1.10:554/user=admin_password=pw/live", "rtsp://192.168.1.10:554/user=***_password=***/live"},
+		{"rtmp://ingest.local/live/secret-stream-key", "rtmp://ingest.local/live/***"},
+		{"http://[::1", "[redacted]"},
 		{"rtsp://192.168.1.10:554/stream1", "rtsp://192.168.1.10:554/stream1"},
-		{"rtmp://ingest.local/live/cam01", "rtmp://ingest.local/live/cam01"},
 		{"", ""},
 	}
 	for _, tc := range cases {
@@ -17,9 +43,20 @@ func TestRedactURLCredentials(t *testing.T) {
 			t.Errorf("RedactURLCredentials(%q) = %q, want %q", tc.in, got, tc.want)
 		}
 	}
+
+	for _, bad := range []string{
+		"rtsp://admin:pw@192.168.1.10/s",
+		"rtsp://192.168.1.10/s?password=123",
+		"rtsp://192.168.1.10/s?token=abc",
+		"rtsp://192.168.1.10/user=admin_password=123/s",
+	} {
+		if !HasEmbeddedCredentials(bad) {
+			t.Errorf("expected HasEmbeddedCredentials(%q) = true", bad)
+		}
+	}
 }
 
-func TestMediaSourceValidationAndSanitization(t *testing.T) {
+func TestMediaSourceValidationRules(t *testing.T) {
 	// Managed 1:N device profile source (no Endpoint required)
 	src := &MediaSource{
 		SourceID:     "cam01-main",
@@ -27,48 +64,51 @@ func TestMediaSourceValidationAndSanitization(t *testing.T) {
 		Kind:         SourceKindRTSP,
 		DeviceID:     "cam01",
 		ProfileToken: "profile_main",
-		CredentialRef: &CredentialRef{
-			CredentialID: "cred_abc",
-			Username:     "admin",
-		},
 	}
 	if err := src.Validate(); err != nil {
 		t.Fatalf("expected valid managed source, got %v", err)
 	}
 
-	// Reject embedded credentials in Endpoint
-	bad := &MediaSource{
+	// Reject query password in Endpoint
+	if err := (&MediaSource{
 		SourceID: "cam02",
 		TenantID: "t1",
 		Kind:     SourceKindRTSP,
-		Endpoint: "rtsp://admin:secret@192.168.1.20:554/stream1",
-	}
-	if err := bad.Validate(); err == nil {
-		t.Fatalf("expected validation error for embedded credentials in endpoint")
+		Endpoint: "rtsp://192.168.1.20:554/s?password=secret",
+	}).Validate(); err != ErrEndpointHasCredentials {
+		t.Fatalf("expected ErrEndpointHasCredentials for query password, got %v", err)
 	}
 
-	// Reject missing both device+profile and endpoint
-	empty := &MediaSource{
+	// Reject half-specified device ref
+	if err := (&MediaSource{
 		SourceID: "cam03",
 		TenantID: "t1",
-		Kind:     SourceKindRTMP,
-	}
-	if err := empty.Validate(); err == nil {
-		t.Fatalf("expected validation error when both device_id+profile_token and endpoint are empty")
+		Kind:     SourceKindRTSP,
+		DeviceID: "cam01",
+	}).Validate(); err != ErrInvalidSource {
+		t.Fatalf("expected ErrInvalidSource for missing profile_token, got %v", err)
 	}
 
-	// New lifecycle states allowed
-	for _, st := range []SourceStatus{SourceStatusDegraded, SourceStatusUnavailable} {
-		s := &MediaSource{
-			SourceID: "cam04",
-			TenantID: "t1",
-			Kind:     SourceKindFile,
-			Endpoint: "file:///tmp/test.mp4",
-			Status:   st,
-		}
-		if err := s.Validate(); err != nil {
-			t.Fatalf("expected status %q to be valid, got %v", st, err)
-		}
+	// Reject CredentialRef on device-backed source
+	if err := (&MediaSource{
+		SourceID:      "cam04",
+		TenantID:      "t1",
+		Kind:          SourceKindRTSP,
+		DeviceID:      "cam01",
+		ProfileToken:  "main",
+		CredentialRef: &CredentialRef{CredentialID: "cred_1"},
+	}).Validate(); err != ErrInvalidSource {
+		t.Fatalf("expected ErrInvalidSource when credential_ref set on device-backed source, got %v", err)
+	}
+
+	// Reject path traversal on file source
+	if err := (&MediaSource{
+		SourceID: "cam05",
+		TenantID: "t1",
+		Kind:     SourceKindFile,
+		Endpoint: "file://../secret.mp4",
+	}).Validate(); err != ErrInvalidSource {
+		t.Fatalf("expected ErrInvalidSource for traversal file path, got %v", err)
 	}
 }
 

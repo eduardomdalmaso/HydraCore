@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strings"
 
+	"hydrastream/internal/adapters/secondary/netguard"
 	"hydrastream/internal/domain"
 	"hydrastream/internal/ports"
 )
@@ -55,6 +56,12 @@ func (h *ONVIFHandler) HandleProbe(w http.ResponseWriter, r *http.Request) {
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		_ = json.NewEncoder(w).Encode(map[string]string{"error": "invalid request body"})
+		return
+	}
+
+	if _, err := netguard.MustDefaultPolicy().ResolveAndValidate(r.Context(), req.IPAddress); err != nil {
+		w.WriteHeader(http.StatusForbidden)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
 		return
 	}
 

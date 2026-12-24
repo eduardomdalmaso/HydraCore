@@ -8,7 +8,6 @@ import (
 	"crypto/sha1"
 	"encoding/base64"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -16,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"hydrastream/internal/adapters/secondary/netguard"
 	"hydrastream/internal/domain"
 )
 
@@ -85,7 +85,7 @@ func (s *soapClient) call(ctx context.Context, endpoint, action, username, passw
 	}
 	defer resp.Body.Close()
 
-	respBytes, err := io.ReadAll(resp.Body)
+	respBytes, err := netguard.ReadLimited(resp.Body, 2<<20)
 	if err != nil {
 		return "", err
 	}
@@ -242,7 +242,7 @@ func (s *soapClient) fetchSnapshotBytes(ctx context.Context, snapshotURL, user, 
 					if err3 == nil {
 						defer resp2.Body.Close()
 						if resp2.StatusCode == http.StatusOK {
-							return io.ReadAll(resp2.Body)
+							return netguard.ReadLimited(resp2.Body, 2<<20)
 						}
 					}
 				}
@@ -254,7 +254,7 @@ func (s *soapClient) fetchSnapshotBytes(ctx context.Context, snapshotURL, user, 
 		return nil, fmt.Errorf("snapshot request returned HTTP %d", resp.StatusCode)
 	}
 
-	return io.ReadAll(resp.Body)
+	return netguard.ReadLimited(resp.Body, 2<<20)
 }
 
 func buildDigestAuthHeader(authHeader, method, rawURL, user, pass string) string {

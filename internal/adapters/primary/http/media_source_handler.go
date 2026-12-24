@@ -31,11 +31,16 @@ func (h *Handler) handleSources(w http.ResponseWriter, r *http.Request) {
 			items, err = h.sourceUC.ListSources(r.Context(), tenantID)
 		}
 		if err != nil {
-			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			writeJSONError(w, http.StatusInternalServerError, "failed to list media sources")
 			return
 		}
 		_ = json.NewEncoder(w).Encode(map[string]interface{}{"items": items, "total": len(items)})
 	case http.MethodPost:
+		if !canMutate(middleware.GetUserRole(r.Context())) {
+			writeJSONError(w, http.StatusForbidden, "forbidden: insufficient role permissions")
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
 		var src domain.MediaSource
 		if err := json.NewDecoder(r.Body).Decode(&src); err != nil {
 			writeJSONError(w, http.StatusBadRequest, "invalid JSON payload")
@@ -43,7 +48,16 @@ func (h *Handler) handleSources(w http.ResponseWriter, r *http.Request) {
 		}
 		src.TenantID = tenantID
 		if err := h.sourceUC.CreateSource(r.Context(), &src); err != nil {
-			writeJSONError(w, http.StatusBadRequest, err.Error())
+			status := http.StatusBadRequest
+			switch {
+			case errors.Is(err, domain.ErrAlreadyExists):
+				status = http.StatusConflict
+			case errors.Is(err, domain.ErrProbeTargetBlocked):
+				status = http.StatusForbidden
+			case errors.Is(err, domain.ErrDeviceNotFound):
+				status = http.StatusNotFound
+			}
+			writeJSONError(w, status, err.Error())
 			return
 		}
 		w.WriteHeader(http.StatusCreated)
@@ -79,10 +93,17 @@ func (h *Handler) handleSourceByID(w http.ResponseWriter, r *http.Request) {
 		}
 		_ = json.NewEncoder(w).Encode(src.SanitizedCopy())
 	case http.MethodDelete:
+		if !canMutate(middleware.GetUserRole(r.Context())) {
+			writeJSONError(w, http.StatusForbidden, "forbidden: insufficient role permissions")
+			return
+		}
 		if err := h.sourceUC.DeleteSource(r.Context(), tenantID, sourceID); err != nil {
 			status := http.StatusInternalServerError
-			if errors.Is(err, domain.ErrMediaSourceNotFound) {
+			switch {
+			case errors.Is(err, domain.ErrMediaSourceNotFound):
 				status = http.StatusNotFound
+			case errors.Is(err, domain.ErrLegacySourceReadOnly):
+				status = http.StatusConflict
 			}
 			writeJSONError(w, status, err.Error())
 			return

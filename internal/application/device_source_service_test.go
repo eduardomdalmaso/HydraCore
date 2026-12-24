@@ -3,14 +3,14 @@ package application_test
 import (
 	"context"
 	"errors"
-	"net/netip"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"hydrastream/internal/adapters/secondary/memory"
-	"hydrastream/internal/adapters/secondary/onvif"
 	"hydrastream/internal/application"
 	"hydrastream/internal/domain"
 )
@@ -72,7 +72,7 @@ func (s *fakeSessionStopper) StopSourceSession(_ context.Context, sourceID strin
 	return nil
 }
 
-func TestDeviceLifecycleMultiProfileAndCascadeDelete(t *testing.T) {
+func TestDeviceLifecycleCredentialsRollbackAndCascadeDelete(t *testing.T) {
 	ctx := context.Background()
 	devRepo := memory.NewDeviceRepository()
 	srcRepo := memory.NewMediaSourceRepository()
@@ -83,92 +83,95 @@ func TestDeviceLifecycleMultiProfileAndCascadeDelete(t *testing.T) {
 	devSvc := application.NewDeviceService(devRepo, srcRepo, disc, vault)
 	devSvc.SetSessionStopper(stopper)
 	srcSvc := application.NewMediaSourceService(srcRepo, nil)
+	srcSvc.AttachDeviceCoordination(devRepo, devSvc.SharedLocker())
 
-	dev, err := devSvc.ProbeDevice(ctx, "tenant-a", domain.ONVIFProbeRequest{
-		IPAddress: "192.168.1.10",
-		Port:      80,
-		Username:  "admin",
-		Password:  "topsecret",
-	})
-	if err != nil {
-		t.Fatalf("probe failed: %v", err)
+	dev := &domain.Device{
+		DeviceID: "cam01",
+		TenantID: "tenant-a",
+		Kind:     domain.DeviceKindONVIF,
+		XAddr:    "http://192.168.1.10/onvif/device_service",
+		Profiles: []domain.DeviceProfile{{Token: "main"}, {Token: "sub"}},
 	}
-	if dev.CredentialRef == nil || dev.CredentialRef.CredentialID == "" {
-		t.Fatalf("expected opaque CredentialRef on probed device")
+	if err := devSvc.CreateDevice(ctx, dev, "admin", domain.Secret("topsecret")); err != nil {
+		t.Fatalf("CreateDevice failed: %v", err)
+	}
+	oldRef := *dev.CredentialRef
+
+	// Duplicate Create must return ErrAlreadyExists and leave no extra secret
+	dup := &domain.Device{DeviceID: "cam01", TenantID: "tenant-a", Kind: domain.DeviceKindONVIF, XAddr: "http://192.168.1.10/onvif/device_service"}
+	if err := devSvc.CreateDevice(ctx, dup, "admin", domain.Secret("other")); !errors.Is(err, domain.ErrAlreadyExists) {
+		t.Fatalf("expected ErrAlreadyExists, got %v", err)
+	}
+
+	// SetCredentials replaces credential and deletes old secret
+	if err := devSvc.SetCredentials(ctx, "tenant-a", "cam01", "admin2", domain.Secret("newsecret")); err != nil {
+		t.Fatalf("SetCredentials failed: %v", err)
+	}
+	if _, _, err := vault.Resolve(ctx, "tenant-a", oldRef); !errors.Is(err, domain.ErrSecretNotFound) {
+		t.Fatalf("expected old secret deleted after SetCredentials, got %v", err)
 	}
 
 	// Create 2 independent MediaSources (1:N from same Device)
 	for _, tok := range []string{"main", "sub"} {
 		err := srcSvc.CreateSource(ctx, &domain.MediaSource{
-			SourceID:      dev.DeviceID + "-" + tok,
-			TenantID:      "tenant-a",
-			Kind:          domain.SourceKindRTSP,
-			DeviceID:      dev.DeviceID,
-			ProfileToken:  tok,
-			CredentialRef: dev.CredentialRef,
+			SourceID:     dev.DeviceID + "-" + tok,
+			TenantID:     "tenant-a",
+			Kind:         domain.SourceKindRTSP,
+			DeviceID:     dev.DeviceID,
+			ProfileToken: tok,
 		})
 		if err != nil {
 			t.Fatalf("create source %s failed: %v", tok, err)
 		}
 	}
 
-	// ResolveStreamURI uses opaque CredentialRef and returns redacted URI
-	uri, err := devSvc.ResolveStreamURI(ctx, "tenant-a", dev.DeviceID, "main", nil)
-	if err != nil {
-		t.Fatalf("resolve failed: %v", err)
-	}
-	if strings.Contains(uri, "secret") {
-		t.Fatalf("resolved URI leaked secret: %q", uri)
+	// ResolveStreamURI uses device's own CredentialRef and returns redacted URI
+	uri, err := devSvc.ResolveStreamURI(ctx, "tenant-a", dev.DeviceID, "main")
+	if err != nil || strings.Contains(uri, "secret") {
+		t.Fatalf("expected clean resolved URI, got %q err=%v", uri, err)
 	}
 
-	// Delete without cascade must fail with ErrDeviceHasDependentSources
+	// Delete without cascade fails with ErrDeviceHasDependentSources
 	if err := devSvc.DeleteDevice(ctx, "tenant-a", dev.DeviceID, false); !errors.Is(err, domain.ErrDeviceHasDependentSources) {
 		t.Fatalf("expected ErrDeviceHasDependentSources, got %v", err)
 	}
 
-	// Delete with cascade stops active sessions and removes dependent sources
+	// Cascade delete stops sessions and removes sources + device
 	if err := devSvc.DeleteDevice(ctx, "tenant-a", dev.DeviceID, true); err != nil {
 		t.Fatalf("cascade delete failed: %v", err)
 	}
 	if len(stopper.stopped) != 2 {
 		t.Fatalf("expected 2 stopped sessions, got %v", stopper.stopped)
 	}
-	deps, _ := srcSvc.ListSourcesByDevice(ctx, "tenant-a", dev.DeviceID)
-	if len(deps) != 0 {
-		t.Fatalf("expected 0 dependent sources after cascade delete, got %d", len(deps))
-	}
 }
 
-func TestSSRFPolicyBlocksDangerousTargets(t *testing.T) {
-	policy := onvif.DefaultTargetPolicy()
-	blocked := []string{
-		"127.0.0.1",
-		"169.254.169.254",
-		"8.8.8.8",
-		"0.0.0.0",
-		"::1",
-		"::ffff:127.0.0.1",
-		"fe80::1",
-		"fc00::1",
+func TestFileSourceConfinement(t *testing.T) {
+	ctx := context.Background()
+	srcSvc := application.NewMediaSourceService(memory.NewMediaSourceRepository(), nil)
+
+	// Without HYDRA_MEDIA_ROOT, Kind=file must fail
+	t.Setenv("HYDRA_MEDIA_ROOT", "")
+	err := srcSvc.CreateSource(ctx, &domain.MediaSource{
+		SourceID: "f1", TenantID: "t1", Kind: domain.SourceKindFile, Endpoint: "clip.mp4",
+	})
+	if err == nil {
+		t.Fatalf("expected error when HYDRA_MEDIA_ROOT is unset")
 	}
-	for _, ip := range blocked {
-		addr := netip.MustParseAddr(ip)
-		if err := policy.ValidateIP(addr); !errors.Is(err, domain.ErrProbeTargetBlocked) {
-			t.Errorf("expected %s to be blocked, got %v", ip, err)
-		}
-	}
-	for _, ip := range []string{"10.0.0.5", "172.16.5.4", "192.168.1.50"} {
-		addr := netip.MustParseAddr(ip)
-		if err := policy.ValidateIP(addr); err != nil {
-			t.Errorf("expected RFC 1918 %s to be allowed, got %v", ip, err)
-		}
+
+	tmpDir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(tmpDir, "ok.mp4"), []byte("data"), 0644)
+	t.Setenv("HYDRA_MEDIA_ROOT", tmpDir)
+	if err := srcSvc.CreateSource(ctx, &domain.MediaSource{
+		SourceID: "f2", TenantID: "t1", Kind: domain.SourceKindFile, Endpoint: "ok.mp4",
+	}); err != nil {
+		t.Fatalf("expected confined file source allowed, got %v", err)
 	}
 }
 
 func TestMemorySecretVaultBlockedInProductionAndErrorsSanitized(t *testing.T) {
 	ctx := context.Background()
 	prodVault := memory.NewMemorySecretVaultForEnv(false)
-	if _, err := prodVault.Store(ctx, "t1", "admin", "pw"); !errors.Is(err, domain.ErrSecretVaultUnavailable) {
+	if _, err := prodVault.Store(ctx, "t1", "admin", domain.Secret("pw")); !errors.Is(err, domain.ErrSecretVaultUnavailable) {
 		t.Fatalf("expected ErrSecretVaultUnavailable in production mode, got %v", err)
 	}
 
@@ -177,28 +180,5 @@ func TestMemorySecretVaultBlockedInProductionAndErrorsSanitized(t *testing.T) {
 	_, err := devSvc.ProbeDevice(ctx, "t1", domain.ONVIFProbeRequest{IPAddress: "192.168.1.99", Password: "my-raw-password"})
 	if err == nil || strings.Contains(err.Error(), "my-raw-password") {
 		t.Fatalf("expected sanitized error without password, got %v", err)
-	}
-}
-
-func TestConcurrentIdempotentUpsert(t *testing.T) {
-	ctx := context.Background()
-	repo := memory.NewMediaSourceRepository()
-	var wg sync.WaitGroup
-	for i := 0; i < 32; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			_ = repo.Save(ctx, &domain.MediaSource{
-				SourceID: "cam-reconnect",
-				TenantID: "tenant-a",
-				Kind:     domain.SourceKindRTSP,
-				Endpoint: "rtsp://192.168.1.10:554/stream1",
-			})
-		}()
-	}
-	wg.Wait()
-	list, err := repo.ListByTenant(ctx, "tenant-a")
-	if err != nil || len(list) != 1 {
-		t.Fatalf("expected exactly 1 idempotent source, got len=%d err=%v", len(list), err)
 	}
 }

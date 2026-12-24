@@ -47,6 +47,7 @@ func main() {
 	sourceService := application.NewMediaSourceService(sourceRepo, streamService)
 	deviceService := application.NewDeviceService(deviceRepo, sourceRepo, onvifAdapter, secretVault)
 	deviceService.SetSessionStopper(sourceService)
+	sourceService.AttachDeviceCoordination(deviceRepo, deviceService.SharedLocker())
 
 	apiHandler := httpAdapter.NewHandler(streamService)
 	apiHandler.SetDeviceUseCase(deviceService)
