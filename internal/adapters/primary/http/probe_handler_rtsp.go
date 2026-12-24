@@ -16,7 +16,6 @@ import (
 
 	"hydrastream/internal/adapters/secondary/proc"
 	"hydrastream/internal/adapters/secondary/rust"
-	"hydrastream/internal/domain"
 )
 
 func extractMediaInfoFromFFmpeg(outStr string) (codec string, resolution string, fps int) {
@@ -145,11 +144,6 @@ func (h *Handler) probeRTSP(w http.ResponseWriter, req StreamProbeRequest) {
 		}
 	}
 
-	onvifChan := make(chan *domain.ONVIFDevice, 1)
-	go func() {
-		onvifChan <- h.autoScanONVIF(host, authUser, authPass)
-	}()
-
 	if authUser != "" {
 		targetURL = injectCredsURL(targetURL, authUser, authPass)
 	}
@@ -158,16 +152,9 @@ func (h *Handler) probeRTSP(w http.ResponseWriter, req StreamProbeRequest) {
 	start := time.Now()
 	tmpFile := filepath.Join("samples", fmt.Sprintf("probe_%d.jpg", time.Now().UnixNano()))
 
-	var onvifDev *domain.ONVIFDevice
-	select {
-	case dev := <-onvifChan:
-		onvifDev = dev
-	case <-time.After(1 * time.Second):
-	}
-
 	candidates := []string{targetURL}
 	if !userInsertedURL && host != "" {
-		candidates = candidateRTSPURLsForHost(host, port, onvifDev, authUser, authPass)
+		candidates = candidateRTSPURLsForHost(host, port, authUser, authPass)
 	}
 
 	// Priority 1: High-Performance Native Rust Retina Client across candidate paths
@@ -204,19 +191,7 @@ func (h *Handler) probeRTSP(w http.ResponseWriter, req StreamProbeRequest) {
 			FPS:          rustRes.FPS,
 			SnapshotURL:  b64Snap,
 			RTSPURL:      targetURL,
-			SubstreamURL: deriveSubstreamURL(targetURL, onvifDev, authUser, authPass),
-		}
-		if onvifDev != nil {
-			resp.ONVIFAvailable = true
-			resp.ONVIFPort = onvifDev.Port
-			if resp.Manufacturer == "" {
-				resp.Manufacturer = onvifDev.Manufacturer
-			}
-			if resp.Model == "" {
-				resp.Model = onvifDev.Model
-			}
-			resp.Firmware = onvifDev.FirmwareVersion
-			resp.SerialNumber = onvifDev.SerialNumber
+			SubstreamURL: deriveSubstreamURL(targetURL),
 		}
 		if resp.Manufacturer == "" {
 			resp.Manufacturer, resp.Model = detectHardwareFromRTSP(targetURL, "")
@@ -257,19 +232,7 @@ func (h *Handler) probeRTSP(w http.ResponseWriter, req StreamProbeRequest) {
 				FPS:          fps,
 				SnapshotURL:  b64,
 				RTSPURL:      targetURL,
-				SubstreamURL: deriveSubstreamURL(targetURL, onvifDev, authUser, authPass),
-			}
-			if onvifDev != nil {
-				resp.ONVIFAvailable = true
-				resp.ONVIFPort = onvifDev.Port
-				if resp.Manufacturer == "" {
-					resp.Manufacturer = onvifDev.Manufacturer
-				}
-				if resp.Model == "" {
-					resp.Model = onvifDev.Model
-				}
-				resp.Firmware = onvifDev.FirmwareVersion
-				resp.SerialNumber = onvifDev.SerialNumber
+				SubstreamURL: deriveSubstreamURL(targetURL),
 			}
 			if resp.Manufacturer == "" {
 				resp.Manufacturer, resp.Model = detectHardwareFromRTSP(targetURL, outStr)
@@ -291,10 +254,6 @@ func (h *Handler) probeRTSP(w http.ResponseWriter, req StreamProbeRequest) {
 			Error:        "Autenticação RTSP necessária (401 Unauthorized). Verifique usuário e senha.",
 		}
 
-		if onvifDev != nil {
-			resp.ONVIFAvailable = true
-			resp.ONVIFPort = onvifDev.Port
-		}
 		_ = json.NewEncoder(w).Encode(resp)
 		return
 	}
@@ -305,13 +264,6 @@ func (h *Handler) probeRTSP(w http.ResponseWriter, req StreamProbeRequest) {
 			LatencyMs: latency,
 			Error:     "Caminho do fluxo RTSP não encontrado (404 Not Found)",
 		}
-		if onvifDev != nil {
-			resp.ONVIFAvailable = true
-			resp.ONVIFPort = onvifDev.Port
-			if onvifDev.RTSPURL != "" {
-				resp.RTSPURL = onvifDev.RTSPURL
-			}
-		}
 		_ = json.NewEncoder(w).Encode(resp)
 		return
 	}
@@ -320,13 +272,6 @@ func (h *Handler) probeRTSP(w http.ResponseWriter, req StreamProbeRequest) {
 		Online:    false,
 		LatencyMs: latency,
 		Error:     fmt.Sprintf("Falha ao conectar via RTSP com %s (timeout ou stream offline)", host),
-	}
-	if onvifDev != nil {
-		failResp.ONVIFAvailable = true
-		failResp.ONVIFPort = onvifDev.Port
-		if onvifDev.RTSPURL != "" {
-			failResp.RTSPURL = onvifDev.RTSPURL
-		}
 	}
 	_ = json.NewEncoder(w).Encode(failResp)
 }

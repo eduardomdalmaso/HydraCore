@@ -94,10 +94,18 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	authEndpoint("/api/v1/telemetry/stats", h.handleControlPanelTelemetry)
 	authEndpoint("/api/v1/diagnostics", diagH.HandleSystemDiagnostics)
 
-	// 5. Protected ONVIF Discovery & Ingestion
+	// 5. Protected ONVIF Discovery & Ingestion (legacy aliases)
 	authEndpoint("/api/v1/onvif/discover", onvifH.HandleDiscover)
 	authEndpoint("/api/v1/onvif/probe", onvifH.HandleProbe)
 	authEndpoint("/api/v1/onvif/import", onvifH.HandleImport, "admin", "operator", "superadmin")
+
+	// 5b. Protected HydraDevice & Unified MediaSource Endpoints (1:N Device -> MediaSource)
+	authEndpoint("/api/v1/devices", h.handleDevices)
+	authEndpoint("/api/v1/devices/discover", h.handleDeviceDiscover)
+	authEndpoint("/api/v1/devices/probe", h.handleDeviceProbe)
+	authEndpoint("/api/v1/devices/", h.handleDeviceByID)
+	authEndpoint("/api/v1/sources", h.handleSources)
+	authEndpoint("/api/v1/sources/", h.handleSourceByID)
 
 	// 6. Direct Recording Fragments Ingestion
 	authEndpoint("/api/v1/recordings/fragments", h.fragHandler.HandleGeneralRecordingsIngest, "admin", "operator", "superadmin", "system")

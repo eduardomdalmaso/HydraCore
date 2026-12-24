@@ -38,6 +38,8 @@ func isValidSourceURL(rawURL string) bool {
 // Handler wraps primary HTTP adapters and dependencies.
 type Handler struct {
 	useCase     ports.StreamUseCase
+	deviceUC    ports.DeviceUseCase
+	sourceUC    ports.MediaSourceUseCase
 	fragHandler *FragmentHandler
 	whepHandler *WHEPHandler
 	diagHandler *DiagnosticsHandler

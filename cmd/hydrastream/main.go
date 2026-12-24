@@ -34,6 +34,9 @@ func main() {
 	hw := gpu.DetectHardware()
 
 	streamRepo := memory.NewStreamRepository()
+	deviceRepo := memory.NewDeviceRepository()
+	sourceRepo := memory.NewMediaSourceRepository()
+	secretVault := memory.NewMemorySecretVault()
 	rtspIngestor := ingest.NewRTSPIngestor()
 	onvifAdapter := onvif.NewONVIFAdapter()
 
@@ -41,7 +44,13 @@ func main() {
 	whepGW := webrtcAdapter.NewPionWHEPGateway(rtspIngestor)
 	streamService.SetWebRTCGateway(whepGW)
 
+	sourceService := application.NewMediaSourceService(sourceRepo, streamService)
+	deviceService := application.NewDeviceService(deviceRepo, sourceRepo, onvifAdapter, secretVault)
+	deviceService.SetSessionStopper(sourceService)
+
 	apiHandler := httpAdapter.NewHandler(streamService)
+	apiHandler.SetDeviceUseCase(deviceService)
+	apiHandler.SetMediaSourceUseCase(sourceService)
 
 	mux := http.NewServeMux()
 	apiHandler.RegisterRoutes(mux)

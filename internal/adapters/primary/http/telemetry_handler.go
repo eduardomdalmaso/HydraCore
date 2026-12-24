@@ -46,6 +46,8 @@ func (th *TelemetryHandler) HandleRoot(w http.ResponseWriter, r *http.Request) {
 			"errors":           "/api/v1/telemetry/errors",
 			"stats":            "/api/v1/telemetry/stats",
 			"streams":          "/api/v1/streams",
+			"sources":          "/api/v1/sources",
+			"devices":          "/api/v1/devices",
 			"onvif_discover":   "/api/v1/onvif/discover",
 			"onvif_probe":      "/api/v1/onvif/probe",
 			"cluster_topology": "/api/v1/cluster/topology",

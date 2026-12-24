@@ -25,7 +25,7 @@ type soapClient struct {
 
 func newSOAPClient() *soapClient {
 	return &soapClient{
-		client: &http.Client{Timeout: 6 * time.Second},
+		client: DefaultTargetPolicy().NewSafeHTTPClient(6 * time.Second),
 	}
 }
 
