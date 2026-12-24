@@ -27,12 +27,8 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 		mux.Handle(pattern, handler)
 	}
 
-	// 1. Public Endpoints (Root Discovery, WebCodecs Bench UI, Health, Metrics, Swagger, Samples)
+	// 1. Public Endpoints (Root Discovery, Health, Metrics, Swagger, Samples)
 	mux.HandleFunc("/", telH.HandleRoot)
-	mux.HandleFunc("/favicon.ico", HandleServeFavicon)
-	mux.HandleFunc("/favicon.svg", HandleServeFavicon)
-	mux.HandleFunc("/ui", HandleRedirectUI)
-	mux.HandleFunc("/ui/", HandleServeUI)
 	mux.HandleFunc("/healthz", telH.HandleHealthz)
 	mux.HandleFunc("/readyz", telH.HandleReadyz)
 	mux.HandleFunc("/metrics", h.handleMetrics)

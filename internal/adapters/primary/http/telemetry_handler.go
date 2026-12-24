@@ -37,7 +37,6 @@ func (th *TelemetryHandler) HandleRoot(w http.ResponseWriter, r *http.Request) {
 		"status":      "online",
 		"version":     "1.0.0",
 		"endpoints": map[string]string{
-			"ui":               "/ui/",
 			"health":           "/api/v1/health",
 			"healthz":          "/healthz",
 			"readyz":           "/readyz",

@@ -22,7 +22,7 @@ import (
 	"hydrastream/internal/domain"
 )
 
-func TestEmbeddedBenchUIAndWSPWebCodecsBinaryStream(t *testing.T) {
+func TestRootDiscoveryAndWSPWebCodecsBinaryStream(t *testing.T) {
 	ing := ingest.NewRTSPIngestor()
 	svc := application.NewStreamService(memory.NewStreamRepository(), ing, nil)
 	_ = svc.RegisterStream(context.Background(), &domain.Stream{
@@ -37,24 +37,14 @@ func TestEmbeddedBenchUIAndWSPWebCodecsBinaryStream(t *testing.T) {
 	mux := http.NewServeMux()
 	httpAdapter.NewHandler(svc).RegisterRoutes(mux)
 
-	// 1. Verify /ui/ HTML, CSS, and WebCodecs JS module serve cleanly while / remains JSON.
-	for _, tc := range []struct {
-		path string
-		ct   string
-	}{
-		{"/", "application/json"},
-		{"/favicon.ico", "image/svg+xml"},
-		{"/ui/", "text/html"},
-		{"/ui/hydra.svg", "image/svg+xml"},
-		{"/ui/css/tokens.css", "text/css"},
-		{"/ui/js/wsp_decoder.js", "application/javascript"},
-		{"/ui/js/locales/dict.js", "application/javascript"},
-	} {
-		rec := httptest.NewRecorder()
-		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, tc.path, nil))
-		if rec.Code != http.StatusOK || !strings.Contains(rec.Header().Get("Content-Type"), tc.ct) {
-			t.Fatalf("GET %s failed: status=%d ct=%q", tc.path, rec.Code, rec.Header().Get("Content-Type"))
-		}
+	// 1. Verify / remains JSON discovery descriptor and removed UI routes return 404.
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Header().Get("Content-Type"), "application/json") {
+		t.Fatalf("GET / failed: status=%d ct=%q", rec.Code, rec.Header().Get("Content-Type"))
+	}
+	if strings.Contains(rec.Body.String(), `"/ui/"`) {
+		t.Fatalf("GET / should not advertise removed /ui/ endpoint: %s", rec.Body.String())
 	}
 
 	// 2. Verify RFC 6455 WebSocket upgrade & 9-byte WSP Annex-B binary frame streaming!

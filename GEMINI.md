@@ -164,22 +164,16 @@ make stream-sample
 Ao final de **qualquer modificação de código**, o agente deve obrigatoriamente executar o seguinte checklist de auto-reparo antes de concluir:
 
 ```bash
-# 1. Auditoria de Limite de Linhas Web (Composables <= 120, Views <= 200, Locales/Types isentos)
-wc -l web/css/*.css web/css/*/*.css web/js/*.js web/js/*/*.js web/src/**/*.css web/src/**/*.jsx 2>/dev/null | awk '$2 !~ /locales|types/ && $1 > 200 { print "VIOLATION: " $2 " has " $1 " lines (>200)" }'
-
-# 2. Auditoria de Limite de Linhas Backend (Go & Rust <= 350 teto)
+# 1. Auditoria de Limite de Linhas Backend (Go & Rust <= 350 teto)
 wc -l crates/hydra-engine/src/*.rs crates/hydra-engine/src/*/*.rs 2>/dev/null | awk '$2 != "total" && $2 !~ /tests/ && $1 > 350 { print "VIOLATION RUST: " $2 " has " $1 " lines (>350)" }'
 
-# 3. Auditoria de Pureza DDD (Nenhum import de net/http no domínio)
+# 2. Auditoria de Pureza DDD (Nenhum import de net/http no domínio)
 grep -rn "net/http" internal/domain/ && echo "VIOLAÇÃO DDD: Remova net/http do domínio!"
 
-# 4. Compilação e Testes Automatizados
+# 3. Compilação e Testes Automatizados
 make test && make build
 
-# 4. Auditoria de Paridade de Internacionalização (i18n)
-# Todo texto ou chave nova adicionada no frontend DEVE existir em todos os idiomas suportados (PT, EN, ES).
-
-# 5. Sincronização da Documentação
+# 4. Sincronização da Documentação
 # Garantir que README.md (Inglês) e README.pt-BR.md (Português) estejam 100% atualizados.
 ```
 

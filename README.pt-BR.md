@@ -219,7 +219,6 @@ HydraStream/
 │           └── shm/        # Adaptador Go para inspeção de POSIX SHM
 ├── sdk/
 │   └── python/             # SDK Python Zero-Copy (`import hydrastream`)
-├── web/                    # Bancada Minimalista W3C WebCodecs Embutida (`go:embed`, 2 cores / 2 fontes)
 ├── examples/
 │   └── python_consumer.py  # Exemplo de consumo zero-copy com OpenCV e YOLO
 ├── bin/                    # Binários compilados e servidor MediaMTX local
