@@ -87,3 +87,4 @@ tools/hud_monitor/app.py
 # Local private camera URLs for benchmarking (NEVER commit/push)
 benchmarks/*.local.txt
 benchmarks/*.local.json
+benchmarks/*.local.db*
