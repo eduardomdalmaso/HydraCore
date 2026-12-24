@@ -27,11 +27,11 @@ type MemorySecretVault struct {
 	devMode bool
 }
 
-// NewMemorySecretVault constructs a MemorySecretVault honoring the current environment mode.
+// NewMemorySecretVault constructs a MemorySecretVault honoring HYDRA_ENV=development explicitly.
 func NewMemorySecretVault() *MemorySecretVault {
 	return &MemorySecretVault{
 		entries: make(map[string]secretEntry),
-		devMode: !isProductionEnv(),
+		devMode: isExplicitDevelopmentEnv(),
 	}
 }
 
@@ -43,13 +43,8 @@ func NewMemorySecretVaultForEnv(devMode bool) *MemorySecretVault {
 	}
 }
 
-func isProductionEnv() bool {
-	for _, k := range []string{"HYDRA_ENV", "APP_ENV", "GO_ENV"} {
-		if strings.EqualFold(strings.TrimSpace(os.Getenv(k)), "production") {
-			return true
-		}
-	}
-	return false
+func isExplicitDevelopmentEnv() bool {
+	return strings.EqualFold(strings.TrimSpace(os.Getenv("HYDRA_ENV")), "development")
 }
 
 // Store saves credentials in memory (dev mode only) and returns an opaque CredentialRef.

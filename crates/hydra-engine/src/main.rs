@@ -246,12 +246,44 @@ fn run_server(args: &[String]) {
         .expect("Failed to build Tokio runtime for Hydra Engine Server");
 
     rt.block_on(async move {
-        let wsp_addr = format!("0.0.0.0:{}", port).parse().expect("Invalid WSP socket address");
-        let rtmp_addr = format!("0.0.0.0:{}", rtmp_port).parse().expect("Invalid RTMP socket address");
-        let registry = Arc::new(hydra_engine::server::StreamRegistry::new());
+        let wsp_host = env::var("WSP_BIND_HOST").ok();
+        let rtmp_host = env::var("RTMP_BIND_HOST").ok();
+        let wsp_token = env::var("WSP_AUTH_TOKEN").ok().filter(|t| !t.trim().is_empty());
+        let rtmp_keys: Vec<String> = env::var("RTMP_PUBLISH_KEYS")
+            .unwrap_or_default()
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
 
-        let wsp_server = hydra_engine::server::WspServer::new(wsp_addr, Arc::clone(&registry));
-        let rtmp_server = hydra_engine::rtmp::RtmpServer::new(rtmp_addr, Arc::clone(&registry));
+        let wsp_addr = match hydra_engine::bind_policy::validate_service_bind(
+            wsp_host.as_deref(),
+            port,
+            wsp_token.is_some(),
+        ) {
+            Ok(a) => a,
+            Err(e) => {
+                eprintln!("❌ [FATAL] WSP bind rejected: {}", e);
+                std::process::exit(1);
+            }
+        };
+        let rtmp_addr = match hydra_engine::bind_policy::validate_service_bind(
+            rtmp_host.as_deref(),
+            rtmp_port,
+            !rtmp_keys.is_empty(),
+        ) {
+            Ok(a) => a,
+            Err(e) => {
+                eprintln!("❌ [FATAL] RTMP bind rejected: {}", e);
+                std::process::exit(1);
+            }
+        };
+
+        let registry = Arc::new(hydra_engine::server::StreamRegistry::new());
+        let wsp_server = hydra_engine::server::WspServer::new(wsp_addr, Arc::clone(&registry))
+            .with_auth_token(wsp_token);
+        let rtmp_server = hydra_engine::rtmp::RtmpServer::new(rtmp_addr, Arc::clone(&registry))
+            .with_publish_keys(rtmp_keys);
 
         if let Some(gpu) = hydra_engine::transcode::detect_nvidia_gpu() {
             println!("⚡ [Hydra Engine] NVIDIA Hardware Acceleration Active: {}", gpu);

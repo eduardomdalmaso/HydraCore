@@ -16,6 +16,7 @@ import (
 	"hydrastream/internal/adapters/secondary/discovery"
 	"hydrastream/internal/adapters/secondary/ingest"
 	natsAdapter "hydrastream/internal/adapters/secondary/nats"
+	"hydrastream/internal/adapters/secondary/netguard"
 	"hydrastream/internal/application"
 	"hydrastream/internal/domain"
 )
@@ -153,57 +154,79 @@ func startRecordingServerServices(
 	}
 	streamService.SetClusterPairHandler(pairLive)
 
-	// 1. Start RTSP Retransmitter (:8554) so AI servers pull streams without touching cameras.
+	// 1. Start RTSP Retransmitter (:8554) with shared bind policy (127.0.0.1 default; auth required if exposed).
 	relayPort := parseEnvPort("RTSP_RELAY_PORT", 8554)
-	retransmitter := ingest.NewRTSPRetransmitter(rtspIngestor, ":"+strconv.Itoa(relayPort))
+	relayBindHost := strings.TrimSpace(os.Getenv("RTSP_RELAY_BIND_HOST"))
+	relayUser := strings.TrimSpace(os.Getenv("RTSP_RELAY_AUTH_USER"))
+	relayPass := strings.TrimSpace(os.Getenv("RTSP_RELAY_AUTH_PASS"))
+	hasRelayAuth := relayUser != "" && relayPass != ""
+	relayAddr, _, bindErr := netguard.ValidateServiceBind(relayBindHost, relayPort, hasRelayAuth)
+	if bindErr != nil {
+		log.Fatalf("❌ [FATAL] RTSP Relay bind rejected: %v", bindErr)
+	}
+	retransmitter := ingest.NewRTSPRetransmitter(rtspIngestor, relayAddr)
+	if hasRelayAuth {
+		retransmitter.SetBasicAuth(relayUser, relayPass)
+	}
 	if err := retransmitter.Start(ctx); err != nil {
-		log.Printf("⚠️ [RTSP Relay] Could not bind port %d (%v)\n", relayPort, err)
+		log.Printf("⚠️ [RTSP Relay] Could not bind %s (%v)\n", relayAddr, err)
 	} else {
-		log.Printf("📡 [RTSP Relay] Zero-camera-load retransmission listening on rtsp://0.0.0.0:%d/<stream_id>\n", relayPort)
+		log.Printf("📡 [RTSP Relay] Zero-camera-load retransmission listening on rtsp://%s/<stream_id> (auth=%v)\n", relayAddr, hasRelayAuth)
 	}
 
-	// 2. Start 40400/UDP Auto-Discovery Responder (IncoreSoft VMS compatible port).
+	// 2. 40400/UDP Auto-Discovery Responder: DISABLED by default; requires ENABLE_UDP_DISCOVERY=true
+	// and DISCOVERY_HMAC_KEY outside HYDRA_ENV=development.
 	udpPort := parseEnvPort("DISCOVERY_UDP_PORT", discovery.DefaultDiscoveryUDPPort)
 	streamService.SetDiscoveryUDPPort(udpPort)
-	hostname, _ := os.Hostname()
-	httpPort := parseEnvPort("PORT", 8080)
-	livePort := parseEnvPort("WSP_PORT", 8085)
+	var udpAgent *discovery.UDPDiscoveryAgent
+	if strings.EqualFold(strings.TrimSpace(os.Getenv("ENABLE_UDP_DISCOVERY")), "true") {
+		hmacKey := strings.TrimSpace(os.Getenv("DISCOVERY_HMAC_KEY"))
+		if hmacKey == "" && !isExplicitDevelopmentMode() {
+			log.Fatalf("❌ [FATAL] ENABLE_UDP_DISCOVERY=true requires DISCOVERY_HMAC_KEY outside HYDRA_ENV=development")
+		}
+		hostname, _ := os.Hostname()
+		httpPort := parseEnvPort("PORT", 8080)
+		livePort := parseEnvPort("WSP_PORT", 8085)
 
-	udpAgent := discovery.NewUDPDiscoveryAgent(udpPort, func() domain.DiscoveredRecordingServer {
-		mu.Lock()
-		nURL := currentNATSURL
-		mu.Unlock()
-		snap, _ := streamService.GetClusterMetrics(ctx)
-		var streams int
-		var score float64
-		if snap != nil && len(snap.Nodes) > 0 {
-			streams = snap.TotalStreams
-			score = snap.Nodes[0].LoadScore
+		udpAgent = discovery.NewUDPDiscoveryAgent(udpPort, func() domain.DiscoveredRecordingServer {
+			mu.Lock()
+			nURL := currentNATSURL
+			mu.Unlock()
+			snap, _ := streamService.GetClusterMetrics(ctx)
+			var streams int
+			var score float64
+			if snap != nil && len(snap.Nodes) > 0 {
+				streams = snap.TotalStreams
+				score = snap.Nodes[0].LoadScore
+			}
+			return domain.DiscoveredRecordingServer{
+				NodeID:        balancer.NodeID(),
+				Role:          balancer.Role(),
+				Hostname:      hostname,
+				OS:            runtime.GOOS,
+				IP:            balancer.LocalIP(),
+				ExternalIP:    strings.TrimSpace(os.Getenv("EXTERNAL_IP")),
+				HTTPPort:      httpPort,
+				LiveViewPort:  livePort,
+				RTSPRelayPort: relayPort,
+				NATSURL:       domain.RedactURLCredentials(nURL),
+				NATSConnected: balancer.HasMesh(),
+				ActiveStreams: streams,
+				LoadScore:     score,
+			}
+		})
+		udpAgent.SetHMACKey(hmacKey)
+		if err := udpAgent.Start(ctx); err != nil {
+			log.Printf("⚠️ [Discovery] Could not bind UDP %d (%v)\n", udpPort, err)
+		} else {
+			log.Printf("🔍 [Discovery] Recording Server LAN responder listening on %d/UDP (hmac=%v)\n", udpPort, hmacKey != "")
 		}
-		return domain.DiscoveredRecordingServer{
-			NodeID:        balancer.NodeID(),
-			Role:          balancer.Role(),
-			Hostname:      hostname,
-			OS:            runtime.GOOS,
-			IP:            balancer.LocalIP(),
-			ExternalIP:    strings.TrimSpace(os.Getenv("EXTERNAL_IP")),
-			HTTPPort:      httpPort,
-			LiveViewPort:  livePort,
-			RTSPRelayPort: relayPort,
-			NATSURL:       nURL,
-			NATSConnected: balancer.HasMesh(),
-			ActiveStreams: streams,
-			LoadScore:     score,
-		}
-	})
-	if err := udpAgent.Start(ctx); err != nil {
-		log.Printf("⚠️ [Discovery] Could not bind UDP %d (%v)\n", udpPort, err)
 	} else {
-		log.Printf("🔍 [Discovery] Recording Server LAN responder listening on %d/UDP\n", udpPort)
+		log.Println("🔒 [Discovery] 40400/UDP LAN responder disabled by default (set ENABLE_UDP_DISCOVERY=true to enable)")
 	}
 
-	// 3. Zero-Touch Auto-Join: Slave discovers Master's NATS URL automatically over 40400/UDP!
-	if balancer.Role() == domain.NodeRoleSlave && (autoDiscoverMaster || !balancer.HasMesh()) {
+	// 3. Zero-Touch Auto-Join: Slave discovers Master's NATS URL only when UDP discovery is explicitly enabled.
+	if udpAgent != nil && balancer.Role() == domain.NodeRoleSlave && (autoDiscoverMaster || !balancer.HasMesh()) {
 		go func() {
 			ticker := time.NewTicker(3 * time.Second)
 			defer ticker.Stop()
@@ -227,7 +250,9 @@ func startRecordingServerServices(
 
 	return func() {
 		cancel()
-		udpAgent.Stop()
+		if udpAgent != nil {
+			udpAgent.Stop()
+		}
 		retransmitter.Stop()
 		mu.Lock()
 		pub := activeNATS

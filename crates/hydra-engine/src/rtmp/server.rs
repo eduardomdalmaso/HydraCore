@@ -21,6 +21,7 @@ pub struct RtmpServer {
     addr: SocketAddr,
     registry: Arc<StreamRegistry>,
     is_running: Arc<AtomicBool>,
+    allowed_keys: Arc<Vec<String>>,
 }
 
 impl RtmpServer {
@@ -29,7 +30,13 @@ impl RtmpServer {
             addr,
             registry,
             is_running: Arc::new(AtomicBool::new(true)),
+            allowed_keys: Arc::new(Vec::new()),
         }
+    }
+
+    pub fn with_publish_keys(mut self, keys: Vec<String>) -> Self {
+        self.allowed_keys = Arc::new(keys.into_iter().filter(|k| !k.trim().is_empty()).collect());
+        self
     }
 
     pub fn shutdown(&self) {
@@ -44,8 +51,9 @@ impl RtmpServer {
             match listener.accept().await {
                 Ok((stream, peer_addr)) => {
                     let reg = Arc::clone(&self.registry);
+                    let keys = Arc::clone(&self.allowed_keys);
                     tokio::spawn(async move {
-                        if let Err(e) = handle_rtmp_connection(stream, peer_addr, reg).await {
+                        if let Err(e) = handle_rtmp_connection_with_keys(stream, peer_addr, reg, keys).await {
                             eprintln!("⚠️ [Hydra RTMP] Connection error from {}: {}", peer_addr, e);
                         }
                     });
@@ -68,6 +76,7 @@ pub struct RtmpSessionState {
     pub out_chunk_size: usize,
     pub chunk_states: HashMap<u32, ChunkStreamState>,
     pub stream_id: Option<String>,
+    pub authorized: bool,
     pub cached_seq_header: Option<Vec<u8>>,
     pub shm_writer: Option<ShmWriter>,
     pub gateway: Option<Arc<AsyncStreamGateway>>,
@@ -81,6 +90,7 @@ impl RtmpSessionState {
             out_chunk_size: RTMP_SERVER_OUT_CHUNK_SIZE,
             chunk_states: HashMap::new(),
             stream_id: None,
+            authorized: false,
             cached_seq_header: None,
             shm_writer: None,
             gateway: None,
@@ -90,9 +100,18 @@ impl RtmpSessionState {
 }
 
 pub async fn handle_rtmp_connection(
+    stream: TcpStream,
+    peer_addr: SocketAddr,
+    registry: Arc<StreamRegistry>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    handle_rtmp_connection_with_keys(stream, peer_addr, registry, Arc::new(Vec::new())).await
+}
+
+pub async fn handle_rtmp_connection_with_keys(
     mut stream: TcpStream,
     peer_addr: SocketAddr,
     registry: Arc<StreamRegistry>,
+    allowed_keys: Arc<Vec<String>>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     rtmp_handshake(&mut stream).await?;
 
@@ -115,7 +134,7 @@ pub async fn handle_rtmp_connection(
                 }
             }
             MSG_AMF0_COMMAND => {
-                handle_amf0_command(&mut stream, &mut state, &msg, &registry).await?;
+                handle_amf0_command(&mut stream, &mut state, &msg, &registry, &allowed_keys).await?;
                 if let Some(ref sid) = state.stream_id {
                     if stream_id_resolved.is_empty() {
                         stream_id_resolved = sid.clone();
@@ -123,6 +142,9 @@ pub async fn handle_rtmp_connection(
                 }
             }
             MSG_VIDEO => {
+                if !state.authorized {
+                    return Err("unauthorized RTMP video frame before publish".into());
+                }
                 handle_video_message(&mut state, &msg)?;
             }
             _ => {}

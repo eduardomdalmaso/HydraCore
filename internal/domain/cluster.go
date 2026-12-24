@@ -60,19 +60,23 @@ type ClusterNodeMetrics struct {
 }
 
 // StreamAssignment maps a registered camera/stream to the node currently ingesting it.
+// Sensitive credentials are never persisted here; nodes resolve CredentialRef locally via SecretVault.
 type StreamAssignment struct {
-	StreamID          string    `json:"stream_id"`
-	NodeID            string    `json:"node_id"`
-	PinnedNodeID      string    `json:"pinned_node_id,omitempty"`
-	TenantID          string    `json:"tenant_id,omitempty"`
-	Protocol          string    `json:"protocol"`
-	SourceURL         string    `json:"source_url"`
-	SubstreamURL      string    `json:"substream_url,omitempty"`
-	RetransmitRTSPURL string    `json:"retransmit_rtsp_url,omitempty"`
-	Codec             string    `json:"codec"`
-	IngestFPS    float64   `json:"ingest_fps"`
-	Status       string    `json:"status"`
-	AssignedAt   time.Time `json:"assigned_at"`
+	StreamID          string         `json:"stream_id"`
+	SourceID          string         `json:"source_id,omitempty"`
+	NodeID            string         `json:"node_id"`
+	AssignedNodeID    string         `json:"assigned_node_id,omitempty"`
+	PinnedNodeID      string         `json:"pinned_node_id,omitempty"`
+	TenantID          string         `json:"tenant_id,omitempty"`
+	Protocol          string         `json:"protocol"`
+	SourceURL         string         `json:"source_url"`
+	SubstreamURL      string         `json:"substream_url,omitempty"`
+	CredentialRef     *CredentialRef `json:"credential_ref,omitempty"`
+	RetransmitRTSPURL string         `json:"retransmit_rtsp_url,omitempty"`
+	Codec             string         `json:"codec"`
+	IngestFPS         float64        `json:"ingest_fps"`
+	Status            string         `json:"status"`
+	AssignedAt        time.Time      `json:"assigned_at"`
 }
 
 // MigrationEvent records an automatic or manual stream handoff between cluster nodes.

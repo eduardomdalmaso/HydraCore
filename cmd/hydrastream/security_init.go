@@ -11,17 +11,13 @@ import (
 	"hydrastream/internal/ports"
 )
 
-func isProductionMode() bool {
-	for _, k := range []string{"HYDRA_ENV", "APP_ENV", "GO_ENV"} {
-		if strings.EqualFold(strings.TrimSpace(os.Getenv(k)), "production") {
-			return true
-		}
-	}
-	return false
+func isExplicitDevelopmentMode() bool {
+	return strings.EqualFold(strings.TrimSpace(os.Getenv("HYDRA_ENV")), "development")
 }
 
 // initVaultAndDeviceRepo initializes HydraSecure AES-256-GCM vault and persistent DeviceRepository.
-// In production mode it fails closed when no valid master key or vault file is configured.
+// Fail-closed by default: MemorySecretVault is ONLY allowed when HYDRA_ENV=development is explicitly set.
+// When HYDRA_ENV is unset or any other value, a valid master key and HYDRA_VAULT_FILE are mandatory.
 func initVaultAndDeviceRepo() (ports.SecretVault, ports.DeviceRepository) {
 	vaultFile := strings.TrimSpace(os.Getenv("HYDRA_VAULT_FILE"))
 	devicesFile := strings.TrimSpace(os.Getenv("HYDRA_DEVICES_FILE"))
@@ -30,12 +26,12 @@ func initVaultAndDeviceRepo() (ports.SecretVault, ports.DeviceRepository) {
 	}
 
 	ring, ringErr := vault.LoadKeyRingFromEnv()
-	if isProductionMode() {
+	if !isExplicitDevelopmentMode() {
 		if ringErr != nil {
-			log.Fatalf("❌ [FATAL] HydraSecure production startup blocked: %v", ringErr)
+			log.Fatalf("❌ [FATAL] HydraSecure startup blocked (set HYDRA_ENV=development for dev mode or provide master key): %v", ringErr)
 		}
 		if vaultFile == "" {
-			log.Fatalf("❌ [FATAL] HydraSecure production startup blocked: HYDRA_VAULT_FILE is required")
+			log.Fatalf("❌ [FATAL] HydraSecure startup blocked: HYDRA_VAULT_FILE is required outside HYDRA_ENV=development")
 		}
 		v, err := vault.NewAESGCMVault(ring, vaultFile)
 		if err != nil {
@@ -66,6 +62,6 @@ func initVaultAndDeviceRepo() (ports.SecretVault, ports.DeviceRepository) {
 		return v, memory.NewDeviceRepository()
 	}
 
-	log.Println("⚠️ [HydraSecure] No master key configured; using MemorySecretVault (DEVELOPMENT ONLY — NO encryption at rest)")
+	log.Println("⚠️ [HydraSecure] HYDRA_ENV=development active with no master key; using MemorySecretVault (NO encryption at rest)")
 	return memory.NewMemorySecretVault(), memory.NewDeviceRepository()
 }

@@ -2,10 +2,14 @@ package discovery
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -15,6 +19,9 @@ import (
 
 const (
 	DefaultDiscoveryUDPPort = 40400
+	maxDiscoveryPacketBytes = 2048
+	rateLimitWindow         = 10 * time.Second
+	rateLimitMaxPackets     = 10
 	msgFindMaster           = "HYDRA_FIND_MASTER_V1"
 	msgDiscoverServers      = "HYDRA_RECORDING_DISCOVER_V1"
 )
@@ -25,16 +32,24 @@ type masterAnnounce struct {
 	NATSURL  string `json:"nats_url"`
 }
 
+type signedEnvelope struct {
+	Payload   json.RawMessage `json:"payload"`
+	Signature string          `json:"sig"`
+}
+
 // NodeInfoProvider supplies live Recording Server / Master metadata to UDP discovery responders.
 type NodeInfoProvider func() domain.DiscoveredRecordingServer
 
-// UDPDiscoveryAgent answers LAN 40400/UDP discovery probes and allows Slaves to locate the Master's NATS URL automatically.
+// UDPDiscoveryAgent answers LAN 40400/UDP discovery probes with optional HMAC-SHA256 authentication,
+// packet size limits, per-IP rate limiting, and sanitized minimal payloads.
 type UDPDiscoveryAgent struct {
 	port     int
 	provider NodeInfoProvider
+	hmacKey  string
 
-	mu   sync.Mutex
-	conn *net.UDPConn
+	mu        sync.Mutex
+	conn      *net.UDPConn
+	rateState map[string][]time.Time
 }
 
 // NewUDPDiscoveryAgent creates a 40400/UDP discovery responder & scanner (pass 0 for OS-assigned ephemeral port).
@@ -43,9 +58,18 @@ func NewUDPDiscoveryAgent(port int, provider NodeInfoProvider) *UDPDiscoveryAgen
 		port = DefaultDiscoveryUDPPort
 	}
 	return &UDPDiscoveryAgent{
-		port:     port,
-		provider: provider,
+		port:      port,
+		provider:  provider,
+		hmacKey:   strings.TrimSpace(os.Getenv("DISCOVERY_HMAC_KEY")),
+		rateState: make(map[string][]time.Time),
 	}
+}
+
+// SetHMACKey configures the shared HMAC-SHA256 secret required on discovery probes and responses.
+func (a *UDPDiscoveryAgent) SetHMACKey(key string) {
+	a.mu.Lock()
+	a.hmacKey = strings.TrimSpace(key)
+	a.mu.Unlock()
 }
 
 // Port returns the bound UDP port (useful when started on ephemeral port 0 in tests).
@@ -86,8 +110,88 @@ func (a *UDPDiscoveryAgent) Stop() {
 	}
 }
 
+func (a *UDPDiscoveryAgent) allowSource(remote *net.UDPAddr) bool {
+	if remote == nil {
+		return false
+	}
+	ip := remote.IP.String()
+	now := time.Now()
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	prev := a.rateState[ip]
+	kept := prev[:0]
+	for _, ts := range prev {
+		if now.Sub(ts) < rateLimitWindow {
+			kept = append(kept, ts)
+		}
+	}
+	if len(kept) >= rateLimitMaxPackets {
+		a.rateState[ip] = kept
+		return false
+	}
+	a.rateState[ip] = append(kept, now)
+	return true
+}
+
+func computeHMAC(key string, payload []byte) string {
+	mac := hmac.New(sha256.New, []byte(key))
+	mac.Write(payload)
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+func verifyHMAC(key string, payload []byte, sigHex string) bool {
+	expected := computeHMAC(key, payload)
+	return hmac.Equal([]byte(strings.ToLower(strings.TrimSpace(sigHex))), []byte(expected))
+}
+
+func formatProbeMessage(msg, hmacKey string) []byte {
+	if hmacKey == "" {
+		return []byte(msg)
+	}
+	return []byte(msg + "|hmac:" + computeHMAC(hmacKey, []byte(msg)))
+}
+
+func verifyProbeMessage(raw, hmacKey string) (string, bool) {
+	if hmacKey == "" {
+		return raw, true
+	}
+	msg, sig, ok := strings.Cut(raw, "|hmac:")
+	if !ok || !verifyHMAC(hmacKey, []byte(msg), sig) {
+		return "", false
+	}
+	return msg, true
+}
+
+func wrapResponse(payload []byte, hmacKey string) []byte {
+	if hmacKey == "" {
+		return payload
+	}
+	env, err := json.Marshal(signedEnvelope{
+		Payload:   json.RawMessage(payload),
+		Signature: computeHMAC(hmacKey, payload),
+	})
+	if err != nil {
+		return payload
+	}
+	return env
+}
+
+func unwrapResponse(raw []byte, hmacKey string) ([]byte, bool) {
+	if hmacKey == "" {
+		return raw, true
+	}
+	var env signedEnvelope
+	if err := json.Unmarshal(raw, &env); err != nil || len(env.Payload) == 0 {
+		return nil, false
+	}
+	if !verifyHMAC(hmacKey, env.Payload, env.Signature) {
+		return nil, false
+	}
+	return env.Payload, true
+}
+
 func (a *UDPDiscoveryAgent) serveLoop(ctx context.Context, conn *net.UDPConn) {
-	buf := make([]byte, 2048)
+	buf := make([]byte, maxDiscoveryPacketBytes+1)
 	for {
 		select {
 		case <-ctx.Done():
@@ -102,18 +206,29 @@ func (a *UDPDiscoveryAgent) serveLoop(ctx context.Context, conn *net.UDPConn) {
 			}
 			return
 		}
-		msg := strings.TrimSpace(string(buf[:n]))
-		if a.provider == nil {
+		if n <= 0 || n > maxDiscoveryPacketBytes {
+			continue
+		}
+		if !a.allowSource(remote) {
+			continue
+		}
+		a.mu.Lock()
+		key := a.hmacKey
+		a.mu.Unlock()
+
+		msg, valid := verifyProbeMessage(strings.TrimSpace(string(buf[:n])), key)
+		if !valid || a.provider == nil {
 			continue
 		}
 		info := a.provider()
+		info.NATSURL = domain.RedactURLCredentials(info.NATSURL)
 
 		switch msg {
 		case msgFindMaster:
 			if info.Role != domain.NodeRoleMaster {
 				continue
 			}
-			natsURL := rewriteLocalhostNATS(info.NATSURL, info.IP)
+			natsURL := domain.RedactURLCredentials(rewriteLocalhostNATS(info.NATSURL, info.IP))
 			if natsURL == "" {
 				continue
 			}
@@ -122,18 +237,18 @@ func (a *UDPDiscoveryAgent) serveLoop(ctx context.Context, conn *net.UDPConn) {
 				MasterID: info.NodeID,
 				NATSURL:  natsURL,
 			})
-			_, _ = conn.WriteToUDP(resp, remote)
+			_, _ = conn.WriteToUDP(wrapResponse(resp, key), remote)
 
 		case msgDiscoverServers:
 			resp, err := json.Marshal(info)
 			if err == nil {
-				_, _ = conn.WriteToUDP(resp, remote)
+				_, _ = conn.WriteToUDP(wrapResponse(resp, key), remote)
 			}
 		}
 	}
 }
 
-// FindMasterNATS broadcasts HYDRA_FIND_MASTER_V1 to targetAddrs (defaults to 255.255.255.255:<port> + 127.0.0.1:<port>)
+// FindMasterNATS broadcasts HYDRA_FIND_MASTER_V1 (signed when DISCOVERY_HMAC_KEY is set)
 // and returns the discovered Master's NATS URL.
 func FindMasterNATS(ctx context.Context, port int, timeout time.Duration, extraTargets ...string) (string, error) {
 	if port <= 0 {
@@ -148,13 +263,14 @@ func FindMasterNATS(ctx context.Context, port int, timeout time.Duration, extraT
 	}
 	defer sock.Close()
 
-	targets := buildUDPTargets(port, extraTargets...)
-	for _, t := range targets {
-		_, _ = sock.WriteToUDP([]byte(msgFindMaster), t)
+	key := strings.TrimSpace(os.Getenv("DISCOVERY_HMAC_KEY"))
+	probe := formatProbeMessage(msgFindMaster, key)
+	for _, t := range buildUDPTargets(port, extraTargets...) {
+		_, _ = sock.WriteToUDP(probe, t)
 	}
 
 	deadline := time.Now().Add(timeout)
-	buf := make([]byte, 2048)
+	buf := make([]byte, maxDiscoveryPacketBytes)
 	for time.Now().Before(deadline) {
 		if ctx.Err() != nil {
 			return "", ctx.Err()
@@ -164,8 +280,12 @@ func FindMasterNATS(ctx context.Context, port int, timeout time.Duration, extraT
 		if err != nil {
 			break
 		}
+		payload, ok := unwrapResponse(buf[:n], key)
+		if !ok {
+			continue
+		}
 		var ann masterAnnounce
-		if json.Unmarshal(buf[:n], &ann) == nil && ann.NATSURL != "" {
+		if json.Unmarshal(payload, &ann) == nil && ann.NATSURL != "" {
 			resolved := ann.NATSURL
 			if remote != nil && !remote.IP.IsLoopback() {
 				resolved = rewriteLocalhostNATS(resolved, remote.IP.String())
@@ -190,14 +310,16 @@ func ScanRecordingServers(ctx context.Context, port int, timeout time.Duration, 
 	}
 	defer sock.Close()
 
+	key := strings.TrimSpace(os.Getenv("DISCOVERY_HMAC_KEY"))
+	probe := formatProbeMessage(msgDiscoverServers, key)
 	for _, t := range buildUDPTargets(port, extraTargets...) {
-		_, _ = sock.WriteToUDP([]byte(msgDiscoverServers), t)
+		_, _ = sock.WriteToUDP(probe, t)
 	}
 
 	seen := make(map[string]bool)
 	var found []domain.DiscoveredRecordingServer
 	deadline := time.Now().Add(timeout)
-	buf := make([]byte, 4096)
+	buf := make([]byte, maxDiscoveryPacketBytes)
 
 	for time.Now().Before(deadline) {
 		if ctx.Err() != nil {
@@ -208,16 +330,20 @@ func ScanRecordingServers(ctx context.Context, port int, timeout time.Duration, 
 		if err != nil {
 			break
 		}
+		payload, ok := unwrapResponse(buf[:n], key)
+		if !ok {
+			continue
+		}
 		var srv domain.DiscoveredRecordingServer
-		if json.Unmarshal(buf[:n], &srv) != nil || srv.NodeID == "" {
+		if json.Unmarshal(payload, &srv) != nil || srv.NodeID == "" {
 			continue
 		}
 		if (srv.IP == "" || srv.IP == "127.0.0.1") && remote != nil && !remote.IP.IsLoopback() {
 			srv.IP = remote.IP.String()
 		}
-		key := srv.NodeID + "@" + fmt.Sprintf("%s:%d", srv.IP, srv.HTTPPort)
-		if !seen[key] {
-			seen[key] = true
+		keyID := srv.NodeID + "@" + fmt.Sprintf("%s:%d", srv.IP, srv.HTTPPort)
+		if !seen[keyID] {
+			seen[keyID] = true
 			found = append(found, srv)
 		}
 	}

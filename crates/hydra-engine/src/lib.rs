@@ -1,3 +1,5 @@
+pub mod bind_policy;
+pub mod registry;
 pub mod shm;
 pub mod governor;
 pub mod pipeline;

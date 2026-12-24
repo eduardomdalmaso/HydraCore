@@ -71,9 +71,18 @@ func startEmbeddedWspEngine() *exec.Cmd {
 		return nil
 	}
 
+	bindHost := os.Getenv("WSP_BIND_HOST")
+	if bindHost == "" {
+		bindHost = "127.0.0.1"
+	}
+	rtmpBindHost := os.Getenv("RTMP_BIND_HOST")
+	if rtmpBindHost == "" {
+		rtmpBindHost = "127.0.0.1"
+	}
+
 	port := os.Getenv("WSP_PORT")
 	if port == "" {
-		if isPortInUse(":8085") {
+		if isPortInUse(net.JoinHostPort(bindHost, "8085")) {
 			port = "8086"
 		} else {
 			port = "8085"
@@ -82,16 +91,16 @@ func startEmbeddedWspEngine() *exec.Cmd {
 
 	rtmpPort := os.Getenv("RTMP_PORT")
 	if rtmpPort == "" {
-		if isPortInUse(":1935") {
+		if isPortInUse(net.JoinHostPort(rtmpBindHost, "1935")) {
 			rtmpPort = "1936"
 		} else {
 			rtmpPort = "1935"
 		}
 	}
 
-	checkAddr := ":" + port
+	checkAddr := net.JoinHostPort(bindHost, port)
 	if isPortInUse(checkAddr) {
-		log.Printf("ℹ️ [HydraStream] WSP Server port %s already active. Attaching to existing instance.\n", checkAddr)
+		log.Printf("ℹ️ [HydraStream] WSP Server %s already active. Attaching to existing instance.\n", checkAddr)
 		return nil
 	}
 
@@ -105,6 +114,6 @@ func startEmbeddedWspEngine() *exec.Cmd {
 		return nil
 	}
 
-	log.Printf("🚀 [HydraStream] Embedded Rust WSP Engine started (PID %d) on ws://0.0.0.0:%s (RTMP push :%s)\n", cmd.Process.Pid, port, rtmpPort)
+	log.Printf("🚀 [HydraStream] Embedded Rust WSP Engine started (PID %d) on ws://%s:%s (RTMP push %s:%s)\n", cmd.Process.Pid, bindHost, port, rtmpBindHost, rtmpPort)
 	return cmd
 }

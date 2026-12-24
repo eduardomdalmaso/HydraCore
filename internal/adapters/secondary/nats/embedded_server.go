@@ -8,6 +8,8 @@ import (
 	"strings"
 	"time"
 
+	"hydrastream/internal/adapters/secondary/netguard"
+
 	natsserver "github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
 )
@@ -20,17 +22,28 @@ type EmbeddedJetStreamServer struct {
 // StartEmbeddedJetStream launches an embedded NATS v2 server with JetStream persistence enabled
 // and provisions Hydra's default durable JetStream streams (HYDRA_EVENTS, HYDRA_RECORDINGS).
 func StartEmbeddedJetStream(host string, port int, storeDir string) (*EmbeddedJetStreamServer, error) {
-	if host == "" {
-		host = "127.0.0.1"
-	}
 	authToken := strings.TrimSpace(os.Getenv("NATS_AUTH_TOKEN"))
-	isLoopback := host == "127.0.0.1" || host == "::1" || strings.EqualFold(host, "localhost")
-	if !isLoopback && authToken == "" {
-		return nil, fmt.Errorf("refusing to bind embedded NATS to non-loopback host %q without NATS_AUTH_TOKEN", host)
-	}
 	if port == 0 {
 		port = 4222
 	}
+	checkPort := port
+	if checkPort < 0 {
+		checkPort = 0
+	}
+	validatedAddr, _, err := netguard.ValidateServiceBind(host, checkPort, authToken != "")
+	if err != nil {
+		return nil, fmt.Errorf("embedded NATS bind rejected: %w", err)
+	}
+	resolvedHost := host
+	if h, _, splitErr := strings.Cut(validatedAddr, ":"); splitErr && h != "" {
+		resolvedHost = strings.Trim(h, "[]")
+	}
+	if strings.HasPrefix(validatedAddr, "[") {
+		if end := strings.Index(validatedAddr, "]"); end > 1 {
+			resolvedHost = validatedAddr[1:end]
+		}
+	}
+	host = resolvedHost
 	if storeDir == "" {
 		storeDir = "storage/nats-jetstream"
 	}

@@ -1,132 +1,29 @@
 //! Dedicated Tokio WebSocket Server for Binary WSP Stream Delivery
 //! High-throughput zero-GC video frame egress for W3C WebCodecs consumers.
 
-use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use futures_util::{SinkExt, StreamExt};
-use parking_lot::RwLock;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::broadcast;
 use tokio_tungstenite::tungstenite::protocol::Message;
-use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+use tokio_tungstenite::tungstenite::http::StatusCode;
+use crate::bind_policy::{ct_eq, extract_bearer_token, AuthRateLimiter};
 use crate::codec::FLAG_KEYFRAME;
-use crate::gateway::AsyncStreamGateway;
-use crate::shm::ShmReader;
-use crate::transcode::TranscodePool;
-use crate::transport::{BroadcastHub, FramePayload, BIT_WEBSOCKET};
+use crate::transport::BIT_WEBSOCKET;
 use crate::wsp::pack_wsp_frame;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StreamCodec {
-    H264,
-    H265,
-}
-
-pub struct StreamEntry {
-    pub stream_id: String,
-    pub codec: StreamCodec,
-    pub gateway: Arc<AsyncStreamGateway>,
-}
-
-/// Registry storing active stream gateways and transcoder pool
-pub struct StreamRegistry {
-    streams: RwLock<HashMap<String, Arc<StreamEntry>>>,
-    transcode_pool: Arc<TranscodePool>,
-}
-
-impl StreamRegistry {
-    pub fn new() -> Self {
-        Self {
-            streams: RwLock::new(HashMap::new()),
-            transcode_pool: Arc::new(TranscodePool::new()),
-        }
-    }
-
-    pub fn register(&self, stream_id: &str, codec: StreamCodec, gateway: Arc<AsyncStreamGateway>) {
-        let entry = Arc::new(StreamEntry {
-            stream_id: stream_id.to_string(),
-            codec,
-            gateway,
-        });
-        self.streams.write().insert(stream_id.to_string(), entry);
-    }
-
-    pub fn unregister(&self, stream_id: &str) {
-        self.streams.write().remove(stream_id);
-    }
-
-    pub fn unregister_if_gateway_matches(&self, stream_id: &str, gateway: &Arc<AsyncStreamGateway>) {
-        let mut map = self.streams.write();
-        if let Some(entry) = map.get(stream_id) {
-            if Arc::ptr_eq(&entry.gateway, gateway) {
-                map.remove(stream_id);
-            }
-        }
-    }
-
-    pub fn get(&self, stream_id: &str) -> Option<Arc<StreamEntry>> {
-        if let Some(entry) = self.streams.read().get(stream_id).cloned() {
-            return Some(entry);
-        }
-        self.try_attach_shm(stream_id)
-    }
-
-    fn try_attach_shm(&self, stream_id: &str) -> Option<Arc<StreamEntry>> {
-        let mut reader = ShmReader::open(stream_id).ok()?;
-        let hub = Arc::new(BroadcastHub::new(64));
-        let gateway = Arc::new(AsyncStreamGateway::new(hub, 64));
-        self.register(stream_id, StreamCodec::H264, gateway.clone());
-        let sid = stream_id.to_string();
-        let gw_clone = gateway.clone();
-        tokio::task::spawn_blocking(move || {
-            let mut buf = Vec::with_capacity(65536);
-            loop {
-                match reader.wait_and_read_frame(&mut buf, Some(std::time::Duration::from_millis(500))) {
-                    Ok(Some(meta)) => {
-                        let payload = FramePayload::new_host(
-                            meta.sequence,
-                            meta.timestamp_us,
-                            reader.header().width,
-                            reader.header().height,
-                            reader.header().format,
-                            BIT_WEBSOCKET,
-                            buf.clone(),
-                        );
-                        if gw_clone.dispatch_frame(payload, meta.flags).is_err() {
-                            break;
-                        }
-                    }
-                    Ok(None) => {
-                        if !std::path::Path::new(&format!("/dev/shm/hydra_{}", sid)).exists() {
-                            break;
-                        }
-                    }
-                    Err(_) => break,
-                }
-            }
-            let _ = sid;
-        });
-        self.streams.read().get(stream_id).cloned()
-    }
-
-    pub fn transcode_pool(&self) -> Arc<TranscodePool> {
-        self.transcode_pool.clone()
-    }
-}
-
-impl Default for StreamRegistry {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+pub use crate::registry::{StreamCodec, StreamEntry, StreamRegistry};
 
 /// Dedicated WSP WebSocket Server
 pub struct WspServer {
     addr: SocketAddr,
     registry: Arc<StreamRegistry>,
     is_running: Arc<AtomicBool>,
+    auth_token: Option<Arc<String>>,
+    rate_limiter: Arc<AuthRateLimiter>,
 }
 
 impl WspServer {
@@ -135,7 +32,14 @@ impl WspServer {
             addr,
             registry,
             is_running: Arc::new(AtomicBool::new(true)),
+            auth_token: None,
+            rate_limiter: Arc::new(AuthRateLimiter::new(std::time::Duration::from_secs(60), 10)),
         }
+    }
+
+    pub fn with_auth_token(mut self, token: Option<String>) -> Self {
+        self.auth_token = token.filter(|t| !t.trim().is_empty()).map(Arc::new);
+        self
     }
 
     pub async fn run(&self) -> Result<(), std::io::Error> {
@@ -146,8 +50,10 @@ impl WspServer {
             match listener.accept().await {
                 Ok((stream, peer_addr)) => {
                     let registry = self.registry.clone();
+                    let token = self.auth_token.clone();
+                    let rl = self.rate_limiter.clone();
                     tokio::spawn(async move {
-                        if let Err(e) = handle_connection(stream, peer_addr, registry).await {
+                        if let Err(e) = handle_connection_with_auth(stream, peer_addr, registry, token, rl).await {
                             eprintln!("⚠️ [Hydra WSP] Client {} error: {}", peer_addr, e);
                         }
                     });
@@ -192,9 +98,39 @@ pub async fn handle_connection(
     peer_addr: SocketAddr,
     registry: Arc<StreamRegistry>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let mut requested_uri = String::new();
+    let rl = Arc::new(AuthRateLimiter::new(std::time::Duration::from_secs(60), 10));
+    handle_connection_with_auth(stream, peer_addr, registry, None, rl).await
+}
 
-    let callback = |req: &Request, resp: Response| {
+pub async fn handle_connection_with_auth(
+    stream: TcpStream,
+    peer_addr: SocketAddr,
+    registry: Arc<StreamRegistry>,
+    auth_token: Option<Arc<String>>,
+    rate_limiter: Arc<AuthRateLimiter>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let mut requested_uri = String::new();
+    let peer_ip = peer_addr.ip();
+
+    let callback = |req: &Request, resp: Response| -> Result<Response, ErrorResponse> {
+        if let Some(ref expected) = auth_token {
+            if rate_limiter.is_limited(peer_ip) {
+                let mut err = ErrorResponse::new(Some("too many auth failures".to_string()));
+                *err.status_mut() = StatusCode::TOO_MANY_REQUESTS;
+                return Err(err);
+            }
+            let provided = extract_bearer_token(req);
+            let valid = provided
+                .as_deref()
+                .map(|p| ct_eq(p.as_bytes(), expected.as_bytes()))
+                .unwrap_or(false);
+            if !valid {
+                rate_limiter.record_failure(peer_ip);
+                let mut err = ErrorResponse::new(Some("unauthorized".to_string()));
+                *err.status_mut() = StatusCode::UNAUTHORIZED;
+                return Err(err);
+            }
+        }
         requested_uri = req.uri().to_string();
         Ok(resp)
     };

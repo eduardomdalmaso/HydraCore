@@ -106,6 +106,7 @@ pub async fn handle_amf0_command<S: AsyncWrite + Unpin>(
     state: &mut super::server::RtmpSessionState,
     msg: &RtmpMessage,
     registry: &Arc<StreamRegistry>,
+    allowed_keys: &[String],
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut payload = &msg.payload[..];
     let cmd_name = match read_amf0_string(&mut payload) {
@@ -160,14 +161,47 @@ pub async fn handle_amf0_command<S: AsyncWrite + Unpin>(
         }
         "publish" => {
             let _null = skip_amf0_value(&mut payload);
-            let publish_path = read_amf0_string(&mut payload).unwrap_or_else(|| "live".to_string());
+            let publish_path = read_amf0_string(&mut payload).unwrap_or_default();
             let clean_stream_id = publish_path
                 .split('?')
                 .next()
-                .unwrap_or("live")
+                .unwrap_or("")
                 .trim_matches('/')
                 .to_string();
 
+            if !allowed_keys.is_empty() {
+                let query_key = publish_path
+                    .split('?')
+                    .nth(1)
+                    .and_then(|q| {
+                        q.split('&').find_map(|pair| {
+                            let mut kv = pair.splitn(2, '=');
+                            if kv.next()? == "key" { kv.next() } else { None }
+                        })
+                    });
+                let key_ok = allowed_keys.iter().any(|allowed| {
+                    crate::bind_policy::ct_eq(clean_stream_id.as_bytes(), allowed.as_bytes())
+                        || query_key.map(|qk| crate::bind_policy::ct_eq(qk.as_bytes(), allowed.as_bytes())).unwrap_or(false)
+                });
+                if !key_ok || clean_stream_id.is_empty() {
+                    let mut body = Vec::new();
+                    write_amf0_string(&mut body, "onStatus");
+                    write_amf0_number(&mut body, 0.0);
+                    body.push(0x05);
+                    body.push(0x03);
+                    write_amf0_prop_string(&mut body, "level", "error");
+                    write_amf0_prop_string(&mut body, "code", "NetStream.Publish.BadName");
+                    write_amf0_prop_string(&mut body, "description", "Unauthorized stream key");
+                    body.extend_from_slice(&[0x00, 0x00, 0x09]);
+                    let _ = write_rtmp_message(stream, 3, MSG_AMF0_COMMAND, 0, 1, &body, state.out_chunk_size).await;
+                    return Err("unauthorized RTMP publish key".into());
+                }
+            }
+            if clean_stream_id.is_empty() {
+                return Err("empty RTMP stream id".into());
+            }
+
+            state.authorized = true;
             state.stream_id = Some(clean_stream_id.clone());
 
             match ShmWriter::create(&clean_stream_id, 1920, 1080, 1, 16) {

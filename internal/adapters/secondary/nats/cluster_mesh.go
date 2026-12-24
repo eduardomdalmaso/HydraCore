@@ -90,7 +90,10 @@ func (m *ClusterNATSMesh) AssignStream(ctx context.Context, nodeID string, strea
 	if m.nc == nil {
 		return errors.New("nats connection unavailable")
 	}
-	payload, err := json.Marshal(stream)
+	sanitized := *stream
+	sanitized.SourceURL = domain.RedactURLCredentials(sanitized.SourceURL)
+	sanitized.SubstreamURL = domain.RedactURLCredentials(sanitized.SubstreamURL)
+	payload, err := json.Marshal(&sanitized)
 	if err != nil {
 		return err
 	}
@@ -198,6 +201,14 @@ func (m *ClusterNATSMesh) SaveClusterAssignment(_ context.Context, assignment do
 	if m.kv == nil {
 		return nil
 	}
+	if assignment.SourceID == "" {
+		assignment.SourceID = assignment.StreamID
+	}
+	if assignment.AssignedNodeID == "" {
+		assignment.AssignedNodeID = assignment.NodeID
+	}
+	assignment.SourceURL = domain.RedactURLCredentials(assignment.SourceURL)
+	assignment.SubstreamURL = domain.RedactURLCredentials(assignment.SubstreamURL)
 	data, err := json.Marshal(assignment)
 	if err != nil {
 		return err

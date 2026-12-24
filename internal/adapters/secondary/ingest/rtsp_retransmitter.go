@@ -3,6 +3,8 @@ package ingest
 import (
 	"bufio"
 	"context"
+	"crypto/subtle"
+	"encoding/base64"
 	"encoding/binary"
 	"fmt"
 	"net"
@@ -54,6 +56,8 @@ func (r *RTSPIngestor) PublishTestRTP(streamID string, rtpPacket []byte) {
 type RTSPRetransmitter struct {
 	ingestor *RTSPIngestor
 	addr     string
+	authUser string
+	authPass string
 
 	mu       sync.Mutex
 	listener net.Listener
@@ -63,12 +67,38 @@ type RTSPRetransmitter struct {
 // NewRTSPRetransmitter creates a TCP RTSP relay server backed by RTSPIngestor's in-memory RTP hub.
 func NewRTSPRetransmitter(ingestor *RTSPIngestor, listenAddr string) *RTSPRetransmitter {
 	if strings.TrimSpace(listenAddr) == "" {
-		listenAddr = ":8554"
+		listenAddr = "127.0.0.1:8554"
 	}
 	return &RTSPRetransmitter{
 		ingestor: ingestor,
 		addr:     listenAddr,
 	}
+}
+
+// SetBasicAuth enables constant-time RTSP Basic authentication on all media/session methods.
+func (rt *RTSPRetransmitter) SetBasicAuth(username, password string) {
+	rt.mu.Lock()
+	rt.authUser = username
+	rt.authPass = password
+	rt.mu.Unlock()
+}
+
+func (rt *RTSPRetransmitter) checkBasicAuth(authHeader string) bool {
+	rt.mu.Lock()
+	u, p := rt.authUser, rt.authPass
+	rt.mu.Unlock()
+	if u == "" && p == "" {
+		return true
+	}
+	if !strings.HasPrefix(strings.ToLower(authHeader), "basic ") {
+		return false
+	}
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(authHeader[len("basic "):]))
+	if err != nil {
+		return false
+	}
+	expected := u + ":" + p
+	return subtle.ConstantTimeCompare(raw, []byte(expected)) == 1
 }
 
 // Addr returns the bound TCP address (useful when bound to :0 in unit tests).
@@ -145,6 +175,7 @@ func (rt *RTSPRetransmitter) handleClient(ctx context.Context, conn net.Conn) {
 		}
 
 		cseq := "1"
+		authHdr := ""
 		for {
 			hdr, err := br.ReadString('\n')
 			if err != nil {
@@ -154,9 +185,19 @@ func (rt *RTSPRetransmitter) handleClient(ctx context.Context, conn net.Conn) {
 			if trimmed == "" {
 				break
 			}
-			if strings.HasPrefix(strings.ToLower(trimmed), "cseq:") {
+			low := strings.ToLower(trimmed)
+			if strings.HasPrefix(low, "cseq:") {
 				cseq = strings.TrimSpace(trimmed[len("cseq:"):])
+			} else if strings.HasPrefix(low, "authorization:") {
+				authHdr = strings.TrimSpace(trimmed[len("authorization:"):])
 			}
+		}
+
+		// Enforce authentication on ALL methods that inspect or access media/sessions.
+		if method != "OPTIONS" && !rt.checkBasicAuth(authHdr) {
+			resp := fmt.Sprintf("RTSP/1.0 401 Unauthorized\r\nCSeq: %s\r\nWWW-Authenticate: Basic realm=\"HydraStream\"\r\n\r\n", cseq)
+			_, _ = conn.Write([]byte(resp))
+			continue
 		}
 
 		switch method {
