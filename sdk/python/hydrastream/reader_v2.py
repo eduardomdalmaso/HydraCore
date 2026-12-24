@@ -1,24 +1,29 @@
 """
-HydraStream Python SDK — SHM v2 Reader (Reader Pin/Refcount protocol).
+HydraStream Python SDK — SHM v2 Reader (flock-backed Lease Pin/Refcount protocol).
 
-Respects the exact binary layout of `crates/hydra-engine/src/shm_v2/mod.rs`:
-- Global header (64 bytes, 64-byte aligned): magic, version=2, width, height, format_id,
-  stride, slot_count, slot_size, write_seq, notify_seq, state, stream_epoch, generation, latest_slot.
-- Slot header (64 bytes, 64-byte aligned): slot_seq, pin_count, slot_state, pts, dts,
-  tb_num, tb_den, timestamp_us, payload_size, flags, generation_and_epoch.
+Respects the exact binary layout of:
+- `crates/hydra-engine/src/shm_v2/mod.rs` (64B global header, 64B slot header)
+- `crates/hydra-engine/src/shm_v2/lease.rs` (64 x 64B cache-line-aligned lease entries)
 
-NOTE (ARM64): Pure Python mmap + struct does not expose strict C11/Rust Acquire/Release fences.
-It is intended for x86_64 TSO validation; ARM64/Jetson deployments should wrap slot pin/unpin
-in a small C/ctypes or PyO3 extension using _Atomic / std::sync::atomic.
+Memory ordering (Dekker / Store-Buffering safe):
+- pin_slot   : `__ATOMIC_SEQ_CST` (`hydra_lease_pin_bit`) followed by `__ATOMIC_SEQ_CST` load of `slot_state`
+- unpin_slot : `__ATOMIC_RELEASE` (`hydra_lease_unpin_bit`)
+
+Fork safety:
+- Lease lock FD is opened non-inheritable (`O_CLOEXEC`) AND registered with
+  `os.register_at_fork(after_in_child=...)` so forked children close their inherited FD
+  immediately without keeping a dead parent's flock alive.
 """
 
 from __future__ import annotations
 
 import ctypes
+import fcntl
 import mmap
 import os
 import struct
 import time
+import weakref
 from dataclasses import dataclass
 from typing import Generator, Optional, Tuple
 
@@ -26,26 +31,10 @@ _ATOMIC_SO_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_shm
 _MAX_PINS = 1024
 _HYDRA_OK = 0
 
-
-def _load_atomic_lib() -> ctypes.CDLL:
-    if not os.path.exists(_ATOMIC_SO_PATH):
-        raise RuntimeError(
-            f"Required atomic helper not found at {_ATOMIC_SO_PATH}. "
-            "Build it with: gcc -O3 -shared -fPIC sdk/python/hydrastream/_shm_atomic.c -o sdk/python/hydrastream/_shm_atomic.so"
-        )
-    lib = ctypes.CDLL(_ATOMIC_SO_PATH)
-    lib.hydra_pin_slot.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
-    lib.hydra_pin_slot.restype = ctypes.c_int
-    lib.hydra_unpin_slot.argtypes = [ctypes.c_void_p]
-    lib.hydra_unpin_slot.restype = ctypes.c_int
-    lib.hydra_load_u32_acq.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
-    lib.hydra_load_u32_acq.restype = ctypes.c_int
-    lib.hydra_load_u64_acq.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint64)]
-    lib.hydra_load_u64_acq.restype = ctypes.c_int
-    return lib
-
-
-_ATOMIC_LIB = _load_atomic_lib()
+MAX_LEASE_READERS = 64
+LEASE_ENTRY_SIZE = 64
+LEASE_FREE = 0
+LEASE_ACTIVE = 1
 
 HYDRA_MAGIC = 0x48594452  # "HYDR"
 HYDRA_SHM_V2_VERSION = 2
@@ -66,6 +55,51 @@ SLOT_HEADER_SIZE = 64
 
 _GLOBAL_FMT = "<IIIIIIIIQIIQII"  # 64 bytes exact
 _SLOT_FMT = "<QIIqqIIQIIQ"       # 64 bytes exact
+
+
+def _load_atomic_lib() -> ctypes.CDLL:
+    if not os.path.exists(_ATOMIC_SO_PATH):
+        raise RuntimeError(
+            f"Required atomic helper not found at {_ATOMIC_SO_PATH}. "
+            "Build it with: gcc -O3 -Wall -Wextra -Werror -shared -fPIC "
+            "sdk/python/hydrastream/_shm_atomic.c -o sdk/python/hydrastream/_shm_atomic.so"
+        )
+    lib = ctypes.CDLL(_ATOMIC_SO_PATH)
+    lib.hydra_pin_slot.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    lib.hydra_pin_slot.restype = ctypes.c_int
+    lib.hydra_unpin_slot.argtypes = [ctypes.c_void_p]
+    lib.hydra_unpin_slot.restype = ctypes.c_int
+    lib.hydra_load_u32_acq.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+    lib.hydra_load_u32_acq.restype = ctypes.c_int
+    lib.hydra_load_u64_acq.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint64)]
+    lib.hydra_load_u64_acq.restype = ctypes.c_int
+    lib.hydra_load_u32_seq_cst.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+    lib.hydra_load_u32_seq_cst.restype = ctypes.c_int
+    lib.hydra_store_u32_rel.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    lib.hydra_store_u32_rel.restype = ctypes.c_int
+    lib.hydra_store_u64_rel.argtypes = [ctypes.c_void_p, ctypes.c_uint64]
+    lib.hydra_store_u64_rel.restype = ctypes.c_int
+    lib.hydra_lease_pin_bit.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    lib.hydra_lease_pin_bit.restype = ctypes.c_int
+    lib.hydra_lease_unpin_bit.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    lib.hydra_lease_unpin_bit.restype = ctypes.c_int
+    return lib
+
+
+_ATOMIC_LIB = _load_atomic_lib()
+_LIVE_LEASE_FDS: list = []
+
+
+def _close_inherited_lease_fds() -> None:
+    for ref in list(_LIVE_LEASE_FDS):
+        reader = ref()
+        if reader is not None:
+            reader._drop_lock_fd_in_child()
+    _LIVE_LEASE_FDS.clear()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_close_inherited_lease_fds)
 
 
 class ShmV2ClosedError(RuntimeError):
@@ -104,9 +138,14 @@ class ReaderMetrics:
 
 
 class ShmV2Reader:
-    """Backend-agnostic Python reader for HydraFrame SHM v2 using slot pin/refcount."""
+    """Backend-agnostic Python reader for HydraFrame SHM v2 using flock-backed lease pins."""
 
-    def __init__(self, shm_key: str, path: Optional[str] = None):
+    def __init__(
+        self,
+        shm_key: str,
+        path: Optional[str] = None,
+        allow_legacy_unleased: bool = False,
+    ):
         self.shm_key = shm_key
         if path is not None:
             self.shm_path = path
@@ -144,17 +183,85 @@ class ShmV2Reader:
         self._base_ref = ctypes.c_char.from_buffer(self._mmap)
         self._base_addr = ctypes.addressof(self._base_ref)
         self._mmap_len = len(self._mmap)
+
+        self._lease_file = None
+        self._lease_mmap = None
+        self._lease_base_ref = None
+        self._lease_base_addr = 0
+        self._lease_lock_fd: Optional[int] = None
+        self._lease_idx: Optional[int] = None
+
+        lease_path = f"{self.shm_path}.leases"
+        if os.path.exists(lease_path):
+            self._acquire_lease(lease_path)
+        elif not allow_legacy_unleased:
+            self.close()
+            raise RuntimeError(
+                f"SHM v2 lease table missing at {lease_path} "
+                "(pass allow_legacy_unleased=True only for legacy tests)."
+            )
+
         self.last_seq = 0
         self.metrics = ReaderMetrics()
 
-    def _pin_slot(self, pin_offset: int) -> None:
+    def _acquire_lease(self, lease_path: str) -> None:
+        for idx in range(MAX_LEASE_READERS):
+            lock_path = f"{self.shm_path}.l{idx}"
+            fd = os.open(lock_path, os.O_CREAT | os.O_RDWR)
+            os.set_inheritable(fd, False)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                os.close(fd)
+                continue
+
+            # Lock granted by kernel: any previous owner is provably dead.
+            self._lease_lock_fd = fd
+            self._lease_idx = idx
+            self._lease_file = open(lease_path, "r+b")
+            self._lease_mmap = mmap.mmap(self._lease_file.fileno(), 0, access=mmap.ACCESS_WRITE)
+            self._lease_base_ref = ctypes.c_char.from_buffer(self._lease_mmap)
+            self._lease_base_addr = ctypes.addressof(self._lease_base_ref)
+
+            entry_addr = self._lease_base_addr + idx * LEASE_ENTRY_SIZE
+            _ATOMIC_LIB.hydra_store_u64_rel(entry_addr + 8, 0)
+            _ATOMIC_LIB.hydra_store_u32_rel(entry_addr + 4, self.generation)
+            _ATOMIC_LIB.hydra_store_u32_rel(entry_addr + 0, LEASE_ACTIVE)
+            _LIVE_LEASE_FDS.append(weakref.ref(self))
+            return
+
+        self.close()
+        raise RuntimeError(f"SHM v2 lease table full ({MAX_LEASE_READERS} live readers)")
+
+    def _drop_lock_fd_in_child(self) -> None:
+        fd = self._lease_lock_fd
+        self._lease_lock_fd = None
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    def _pin_slot(self, idx: int, pin_offset: int) -> None:
+        if self._lease_idx is not None:
+            mask_addr = self._lease_base_addr + self._lease_idx * LEASE_ENTRY_SIZE + 8
+            rc = _ATOMIC_LIB.hydra_lease_pin_bit(mask_addr, idx)
+            if rc != _HYDRA_OK:
+                raise RuntimeError(f"hydra_lease_pin_bit failed (rc={rc}) for slot {idx}")
+            return
         if pin_offset < 0 or pin_offset + 4 > self._mmap_len:
             raise ValueError(f"pin_offset out of bounds: {pin_offset}")
         rc = _ATOMIC_LIB.hydra_pin_slot(self._base_addr + pin_offset, _MAX_PINS)
         if rc != _HYDRA_OK:
             raise RuntimeError(f"hydra_pin_slot failed (rc={rc}) at offset {pin_offset}")
 
-    def _unpin_slot(self, pin_offset: int) -> None:
+    def _unpin_slot(self, idx: int, pin_offset: int) -> None:
+        if self._lease_idx is not None:
+            mask_addr = self._lease_base_addr + self._lease_idx * LEASE_ENTRY_SIZE + 8
+            rc = _ATOMIC_LIB.hydra_lease_unpin_bit(mask_addr, idx)
+            if rc != _HYDRA_OK:
+                raise RuntimeError(f"hydra_lease_unpin_bit failed (rc={rc}) for slot {idx}")
+            return
         if pin_offset < 0 or pin_offset + 4 > self._mmap_len:
             raise ValueError(f"pin_offset out of bounds: {pin_offset}")
         rc = _ATOMIC_LIB.hydra_unpin_slot(self._base_addr + pin_offset)
@@ -168,15 +275,15 @@ class ShmV2Reader:
             raise RuntimeError(f"hydra_load_u32_acq failed (rc={rc}) at offset {offset}")
         return val.value
 
-    def _load_u64_acq(self, offset: int) -> int:
-        val = ctypes.c_uint64(0)
-        rc = _ATOMIC_LIB.hydra_load_u64_acq(self._base_addr + offset, ctypes.byref(val))
+    def _load_u32_seq_cst(self, offset: int) -> int:
+        val = ctypes.c_uint32(0)
+        rc = _ATOMIC_LIB.hydra_load_u32_seq_cst(self._base_addr + offset, ctypes.byref(val))
         if rc != _HYDRA_OK:
-            raise RuntimeError(f"hydra_load_u64_acq failed (rc={rc}) at offset {offset}")
+            raise RuntimeError(f"hydra_load_u32_seq_cst failed (rc={rc}) at offset {offset}")
         return val.value
 
     def read_latest(self) -> Optional[Tuple[FrameV2Meta, bytes]]:
-        """Reads the latest READY frame safely under a slot pin, returning (meta, bytes) or None."""
+        """Reads the latest READY frame safely under a lease pin, returning (meta, bytes) or None."""
         t0 = time.perf_counter()
         state = self._load_u32_acq(44)
         if state == SHM_STATE_CLOSED:
@@ -200,12 +307,18 @@ class ShmV2Reader:
                 continue
             slot_off = GLOBAL_HEADER_SIZE + idx * self.slot_size
             pin_off = slot_off + 8
-            self._pin_slot(pin_off)
+            self._pin_slot(idx, pin_off)
             try:
+                # Dekker / Store-Buffering handshake: read slot_state with SEQ_CST after pin.
+                slot_state = self._load_u32_seq_cst(slot_off + 12)
+                if slot_state != SLOT_READY:
+                    self.metrics.pin_retries += 1
+                    continue
+
                 (
                     slot_seq,
                     _pin_count,
-                    slot_state,
+                    _slot_state,
                     pts,
                     dts,
                     tb_num,
@@ -216,7 +329,7 @@ class ShmV2Reader:
                     gen_and_epoch,
                 ) = struct.unpack_from(_SLOT_FMT, self._mmap, slot_off)
 
-                if slot_state != SLOT_READY or slot_seq == 0 or slot_seq <= self.last_seq:
+                if slot_seq == 0 or slot_seq <= self.last_seq:
                     self.metrics.pin_retries += 1
                     continue
                 if payload_size > (self.slot_size - SLOT_HEADER_SIZE):
@@ -225,7 +338,7 @@ class ShmV2Reader:
                 start = slot_off + SLOT_HEADER_SIZE
                 data = bytes(self._mmap[start : start + payload_size])
 
-                if struct.unpack_from("<I", self._mmap, 44)[0] == SHM_STATE_CLOSED:
+                if self._load_u32_acq(44) == SHM_STATE_CLOSED:
                     raise ShmV2ClosedError(f"SHM v2 '{self.shm_key}' closed during read")
 
                 slot_gen = (gen_and_epoch >> 32) & 0xFFFFFFFF
@@ -259,7 +372,7 @@ class ShmV2Reader:
                     data,
                 )
             finally:
-                self._unpin_slot(pin_off)
+                self._unpin_slot(idx, pin_off)
 
         return None
 
@@ -277,6 +390,28 @@ class ShmV2Reader:
             time.sleep(0.001)
 
     def close(self) -> None:
+        if getattr(self, "_lease_idx", None) is not None and getattr(self, "_lease_base_addr", 0):
+            entry_addr = self._lease_base_addr + self._lease_idx * LEASE_ENTRY_SIZE
+            _ATOMIC_LIB.hydra_store_u64_rel(entry_addr + 8, 0)
+            _ATOMIC_LIB.hydra_store_u32_rel(entry_addr + 0, LEASE_FREE)
+        self._lease_idx = None
+        if getattr(self, "_lease_base_ref", None) is not None:
+            self._lease_base_ref = None
+        self._lease_base_addr = 0
+        if getattr(self, "_lease_mmap", None):
+            self._lease_mmap.close()
+            self._lease_mmap = None
+        if getattr(self, "_lease_file", None):
+            self._lease_file.close()
+            self._lease_file = None
+        if getattr(self, "_lease_lock_fd", None) is not None:
+            try:
+                fcntl.flock(self._lease_lock_fd, fcntl.LOCK_UN)
+                os.close(self._lease_lock_fd)
+            except OSError:
+                pass
+            self._lease_lock_fd = None
+
         if getattr(self, "_base_ref", None) is not None:
             self._base_ref = None
         if getattr(self, "_mmap", None):
