@@ -145,13 +145,22 @@ fn handle_session_metrics(state: &ControlState, source_id: &str) -> (u16, String
         None => return (404, r#"{"error":"session not found"}"#.into()),
     };
     let snap = s.media.snapshot();
+    let rx_bytes = snap.hub.rx_bytes_total;
+    let tx_bytes = snap.hub.tx_bytes_total;
     let out = SessionMetricsResponse {
         source_id: snap.source_id,
+        codec: s.media.codec_name().to_string(),
+        health: s.media.health_status(snap.hub.last_packet_age_ms).to_string(),
         stream_epoch: snap.hub.stream_epoch,
         reconnect_count: snap.hub.reconnect_count,
         published_packets: snap.hub.published_packets,
         dropped_packets_total: snap.hub.total_dropped_packets,
+        rx_bytes_total: rx_bytes,
+        tx_bytes_total: tx_bytes,
         ingest_fps: s.media.ingest_fps(),
+        ingest_bitrate_kbps: s.media.bitrate_kbps(rx_bytes),
+        egress_bitrate_kbps: s.media.bitrate_kbps(tx_bytes),
+        last_packet_age_ms: snap.hub.last_packet_age_ms,
         decoder_active: !s.decoded_keys.is_empty(),
         compressed_consumers: s.compressed_consumers.len(),
         decoded_consumers: s.decoded_keys.len(),
@@ -238,79 +247,5 @@ fn handle_delete_consumer(state: &ControlState, source_id: &str, cid: &str) -> (
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn session_metrics_and_ingest_metrics_expose_live_counters() {
-        let state = ControlState::new();
-        let (st, _) = dispatch_request(
-            &state,
-            "POST",
-            "/internal/v1/sessions",
-            br#"{"source_id":"cam_metrics","codec":"h264"}"#,
-        );
-        assert_eq!(st, 201);
-
-        let metrics = state.ingest_metrics("cam_metrics").expect("collector present");
-        metrics.record_seq_gap(3);
-        metrics.record_read_timeout();
-        metrics.record_upstream_gap_ms(1200, 500);
-
-        let (st, body) = dispatch_request(
-            &state,
-            "GET",
-            "/internal/v1/sessions/cam_metrics/metrics",
-            b"",
-        );
-        assert_eq!(st, 200);
-        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(v["source_id"], "cam_metrics");
-        assert_eq!(v["rtsp_ingest"]["rtp_seq_gaps"], 1);
-        assert_eq!(v["rtsp_ingest"]["rtp_packets_missing_estimate"], 3);
-        assert_eq!(v["rtsp_ingest"]["rtsp_read_timeouts"], 1);
-        assert_eq!(v["rtsp_ingest"]["upstream_stalls"], 1);
-
-        let (st2, body2) = dispatch_request(
-            &state,
-            "GET",
-            "/internal/v1/sessions/cam_metrics/ingest-metrics",
-            b"",
-        );
-        assert_eq!(st2, 200);
-        let v2: serde_json::Value = serde_json::from_str(&body2).unwrap();
-        assert_eq!(v2["max_upstream_gap_ms"], 1200);
-    }
-
-    #[test]
-    fn health_endpoint_reports_ok_and_session_count() {
-        let state = ControlState::new();
-        let (st, body) = dispatch_request(&state, "GET", "/internal/v1/health", b"");
-        assert_eq!(st, 200);
-        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(v["status"], "ok");
-        assert_eq!(v["engine"], "hydra-engine");
-        assert_eq!(v["sessions"], 0);
-    }
-
-    #[tokio::test]
-    async fn probe_and_snapshot_validate_payloads() {
-        let state = ControlState::new();
-        let (st, _) = dispatch_request_async(&state, "POST", "/internal/v1/probe", b"{").await;
-        assert_eq!(st, 400);
-        let (st, _) =
-            dispatch_request_async(&state, "POST", "/internal/v1/probe", br#"{"url":"  "}"#).await;
-        assert_eq!(st, 400);
-        let (st, _) =
-            dispatch_request_async(&state, "POST", "/internal/v1/snapshot", br#"{"url":""}"#).await;
-        assert_eq!(st, 400);
-    }
-
-    #[test]
-    fn base64_encode_matches_rfc4648() {
-        assert_eq!(media_routes::base64_encode(b""), "");
-        assert_eq!(media_routes::base64_encode(b"f"), "Zg==");
-        assert_eq!(media_routes::base64_encode(b"fo"), "Zm8=");
-        assert_eq!(media_routes::base64_encode(b"foo"), "Zm9v");
-    }
-}
+#[path = "control_api_routes_tests.rs"]
+mod tests;

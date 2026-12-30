@@ -40,11 +40,18 @@ type ConsumerHandle struct {
 // SessionMetrics reports live non-sensitive telemetry for an active Rust MediaSession.
 type SessionMetrics struct {
 	SourceID            string  `json:"source_id"`
+	Codec               string  `json:"codec,omitempty"`
+	Health              string  `json:"health,omitempty"`
 	StreamEpoch         uint64  `json:"stream_epoch"`
 	ReconnectCount      uint64  `json:"reconnect_count"`
 	PublishedPackets    uint64  `json:"published_packets"`
 	DroppedPacketsTotal uint64  `json:"dropped_packets_total"`
+	RXBytesTotal        uint64  `json:"rx_bytes_total"`
+	TXBytesTotal        uint64  `json:"tx_bytes_total"`
 	IngestFPS           float64 `json:"ingest_fps"`
+	IngestBitrateKbps   float64 `json:"ingest_bitrate_kbps"`
+	EgressBitrateKbps   float64 `json:"egress_bitrate_kbps"`
+	LastPacketAgeMs     *uint64 `json:"last_packet_age_ms,omitempty"`
 	DecoderActive       bool    `json:"decoder_active"`
 	CompressedConsumers int     `json:"compressed_consumers"`
 	DecodedConsumers    int     `json:"decoded_consumers"`

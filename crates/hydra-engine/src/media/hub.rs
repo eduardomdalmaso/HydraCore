@@ -5,6 +5,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 
 use parking_lot::Mutex;
 use tokio::sync::Notify;
@@ -36,7 +37,7 @@ impl ConsumerQueue {
         }
     }
 
-    fn enqueue(&mut self, pkt: &CompressedPacket, fallback_config: &Option<Arc<[u8]>>) {
+    fn enqueue(&mut self, pkt: &CompressedPacket, fallback_config: &Option<Arc<[u8]>>) -> usize {
         let policy = pkt.track_kind.default_drop_policy();
 
         match policy {
@@ -44,7 +45,7 @@ impl ConsumerQueue {
                 if self.awaiting_video_keyframe {
                     if !pkt.is_keyframe || pkt.is_corrupted {
                         self.dropped_packets += 1;
-                        return;
+                        return 0;
                     }
                     self.awaiting_video_keyframe = false;
                     self.pending_discontinuity = true;
@@ -60,7 +61,7 @@ impl ConsumerQueue {
                     } else {
                         self.dropped_packets += 1;
                         self.awaiting_video_keyframe = true;
-                        return;
+                        return 0;
                     }
                 }
 
@@ -72,8 +73,10 @@ impl ConsumerQueue {
                     }
                     self.pending_discontinuity = false;
                 }
+                let bytes = out.data.len();
                 self.queue.push_back(out);
                 self.notify.notify_one();
+                bytes
             }
             DropPolicy::DropOldest => {
                 if self.queue.len() >= self.capacity {
@@ -86,8 +89,10 @@ impl ConsumerQueue {
                     out.discontinuity = true;
                     self.pending_discontinuity = false;
                 }
+                let bytes = out.data.len();
                 self.queue.push_back(out);
                 self.notify.notify_one();
+                bytes
             }
         }
     }
@@ -99,6 +104,9 @@ pub struct HubMetrics {
     pub stream_epoch: u64,
     pub reconnect_count: u64,
     pub published_packets: u64,
+    pub rx_bytes_total: u64,
+    pub tx_bytes_total: u64,
+    pub last_packet_age_ms: Option<u64>,
     pub consumer_count: usize,
     pub total_dropped_packets: u64,
     pub gop_cached_packets: usize,
@@ -116,6 +124,10 @@ pub struct CompressedMediaHub {
     source_id: Arc<str>,
     inner: Mutex<HubInner>,
     published_packets: AtomicU64,
+    rx_bytes_total: AtomicU64,
+    tx_bytes_total: AtomicU64,
+    started_at: Instant,
+    last_packet_ms_plus1: AtomicU64,
 }
 
 struct HubInner {
@@ -176,6 +188,10 @@ impl CompressedMediaHub {
                 consumers: HashMap::new(),
             }),
             published_packets: AtomicU64::new(0),
+            rx_bytes_total: AtomicU64::new(0),
+            tx_bytes_total: AtomicU64::new(0),
+            started_at: Instant::now(),
+            last_packet_ms_plus1: AtomicU64::new(0),
         })
     }
 
@@ -246,13 +262,21 @@ impl CompressedMediaHub {
             inner.mark_next_discontinuity = false;
         }
 
+        let pkt_bytes = pkt.data.len() as u64;
         inner.gop_cache.push(&pkt);
         let fallback_cfg = inner.gop_cache.codec_config();
 
+        let mut sent_bytes: u64 = 0;
         for q_arc in inner.consumers.values() {
-            q_arc.lock().enqueue(&pkt, &fallback_cfg);
+            sent_bytes += q_arc.lock().enqueue(&pkt, &fallback_cfg) as u64;
         }
         self.published_packets.fetch_add(1, Ordering::Relaxed);
+        self.rx_bytes_total.fetch_add(pkt_bytes, Ordering::Relaxed);
+        if sent_bytes > 0 {
+            self.tx_bytes_total.fetch_add(sent_bytes, Ordering::Relaxed);
+        }
+        let now_ms = self.started_at.elapsed().as_millis() as u64;
+        self.last_packet_ms_plus1.store(now_ms + 1, Ordering::Relaxed);
     }
 
     pub fn metrics(&self) -> HubMetrics {
@@ -261,11 +285,21 @@ impl CompressedMediaHub {
         for q_arc in inner.consumers.values() {
             total_dropped += q_arc.lock().dropped_packets;
         }
+        let last_plus1 = self.last_packet_ms_plus1.load(Ordering::Relaxed);
+        let last_packet_age_ms = if last_plus1 == 0 {
+            None
+        } else {
+            let now_ms = self.started_at.elapsed().as_millis() as u64;
+            Some(now_ms.saturating_sub(last_plus1 - 1))
+        };
         HubMetrics {
             source_id: self.source_id.to_string(),
             stream_epoch: inner.stream_epoch,
             reconnect_count: inner.reconnect_count,
             published_packets: self.published_packets.load(Ordering::Relaxed),
+            rx_bytes_total: self.rx_bytes_total.load(Ordering::Relaxed),
+            tx_bytes_total: self.tx_bytes_total.load(Ordering::Relaxed),
+            last_packet_age_ms,
             consumer_count: inner.consumers.len(),
             total_dropped_packets: total_dropped,
             gop_cached_packets: inner.gop_cache.len(),

@@ -149,6 +149,16 @@ impl MediaSession {
         self.decoder_active.store(active, Ordering::Release);
     }
 
+    pub fn codec_name(&self) -> &'static str {
+        match self.codec {
+            CodecKind::H264 => "h264",
+            CodecKind::H265 => "h265",
+            CodecKind::Aac => "aac",
+            CodecKind::Opus => "opus",
+            CodecKind::Unknown => "unknown",
+        }
+    }
+
     pub fn ingest_fps(&self) -> f64 {
         let count = self.published_video_units.load(Ordering::Relaxed);
         let elapsed = self.started_at.elapsed().as_secs_f64();
@@ -156,6 +166,22 @@ impl MediaSession {
             return 0.0;
         }
         ((count as f64 / elapsed) * 100.0).round() / 100.0
+    }
+
+    pub fn bitrate_kbps(&self, total_bytes: u64) -> f64 {
+        let elapsed = self.started_at.elapsed().as_secs_f64();
+        if total_bytes == 0 || elapsed <= 0.0 {
+            return 0.0;
+        }
+        (((total_bytes as f64) * 8.0 / 1024.0) / elapsed * 100.0).round() / 100.0
+    }
+
+    pub fn health_status(&self, last_packet_age_ms: Option<u64>) -> &'static str {
+        match last_packet_age_ms {
+            Some(age) if age <= 5_000 => "healthy",
+            Some(age) if age <= 15_000 => "degraded",
+            _ => "unhealthy",
+        }
     }
 
     pub fn snapshot(&self) -> SessionSnapshot {
