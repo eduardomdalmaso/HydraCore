@@ -121,3 +121,119 @@ fn session_metrics_report_codec_health_and_fanout_bytes() {
     assert!(v1["ingest_bitrate_kbps"].as_f64().unwrap() > 0.0);
     assert!(v1["egress_bitrate_kbps"].as_f64().unwrap() > 0.0);
 }
+
+#[test]
+fn list_sessions_reflects_create_and_delete() {
+    let state = ControlState::new();
+    let (st0, body0) = dispatch_request(&state, "GET", "/internal/v1/sessions", b"");
+    assert_eq!(st0, 200);
+    let arr0: Vec<serde_json::Value> = serde_json::from_str(&body0).unwrap();
+    assert!(arr0.is_empty());
+
+    assert_eq!(
+        dispatch_request(
+            &state,
+            "POST",
+            "/internal/v1/sessions",
+            br#"{"source_id":"cam_a","codec":"h264"}"#
+        )
+        .0,
+        201
+    );
+    assert_eq!(
+        dispatch_request(
+            &state,
+            "POST",
+            "/internal/v1/sessions",
+            br#"{"source_id":"cam_b","codec":"h265"}"#
+        )
+        .0,
+        201
+    );
+
+    let (st1, body1) = dispatch_request(&state, "GET", "/internal/v1/sessions", b"");
+    assert_eq!(st1, 200);
+    let arr1: Vec<serde_json::Value> = serde_json::from_str(&body1).unwrap();
+    assert_eq!(arr1.len(), 2);
+
+    assert_eq!(
+        dispatch_request(&state, "DELETE", "/internal/v1/sessions/cam_a", b"").0,
+        204
+    );
+    let (st2, body2) = dispatch_request(&state, "GET", "/internal/v1/sessions", b"");
+    assert_eq!(st2, 200);
+    let arr2: Vec<serde_json::Value> = serde_json::from_str(&body2).unwrap();
+    assert_eq!(arr2.len(), 1);
+    assert_eq!(arr2[0]["source_id"], "cam_b");
+}
+
+#[tokio::test]
+async fn start_session_with_host_streams_live_metrics_and_delete_aborts() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let server_task = tokio::spawn(async move {
+        let Ok((mut sock, _)) = listener.accept().await else {
+            return;
+        };
+        let mut buf = [0u8; 2048];
+        for step in 0..3 {
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            if n == 0 {
+                return;
+            }
+            let resp = match step {
+                0 => "RTSP/1.0 200 OK\r\nCSeq: 1\r\nContent-Type: application/sdp\r\nContent-Length: 42\r\n\r\nv=0\r\nm=video 0 RTP/AVP 96\r\na=rtpmap:96 H264\r\n",
+                1 => "RTSP/1.0 200 OK\r\nCSeq: 2\r\nSession: mock-sess\r\n\r\n",
+                _ => "RTSP/1.0 200 OK\r\nCSeq: 3\r\nSession: mock-sess\r\n\r\n",
+            };
+            if sock.write_all(resp.as_bytes()).await.is_err() {
+                return;
+            }
+        }
+        // Send 3 RFC 2326 interleaved RTP packets (header 12 bytes + 16 payload bytes).
+        for seq in 1u16..=3u16 {
+            let mut pkt = vec![b'$', 0, 0, 28, 0x80, 96];
+            pkt.extend_from_slice(&seq.to_be_bytes());
+            pkt.extend_from_slice(&[0, 0, 0, 1]); // ts
+            pkt.extend_from_slice(&0x11223344u32.to_be_bytes()); // ssrc
+            pkt.extend_from_slice(&[0x55u8; 16]);
+            if sock.write_all(&pkt).await.is_err() {
+                return;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    });
+
+    let state = ControlState::new();
+    let payload = serde_json::json!({
+        "source_id": "cam_live",
+        "kind": "rtsp",
+        "codec": "h264",
+        "host_ip": "127.0.0.1",
+        "port": port,
+        "path": "/stream1"
+    });
+    let (st, _) = dispatch_request(&state, "POST", "/internal/v1/sessions", payload.to_string().as_bytes());
+    assert_eq!(st, 201);
+
+    let mut ok = false;
+    for _ in 0..40 {
+        let (_, body) = dispatch_request(&state, "GET", "/internal/v1/sessions/cam_live/metrics", b"");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        if v["rtsp_ingest"]["rtp_packets_received"].as_u64().unwrap_or(0) >= 3 {
+            assert!(v["rx_bytes_total"].as_u64().unwrap() >= 96);
+            assert_eq!(v["health"], "healthy");
+            ok = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(ok, "expected live RTP metrics from mock RTSP server");
+
+    assert_eq!(dispatch_request(&state, "DELETE", "/internal/v1/sessions/cam_live", b"").0, 204);
+    server_task.abort();
+}

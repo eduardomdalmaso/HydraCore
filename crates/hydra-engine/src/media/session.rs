@@ -176,6 +176,10 @@ impl MediaSession {
         (((total_bytes as f64) * 8.0 / 1024.0) / elapsed * 100.0).round() / 100.0
     }
 
+    pub fn record_transport_activity(&self, bytes: u64) {
+        self.hub.record_transport_activity(bytes);
+    }
+
     pub fn health_status(&self, last_packet_age_ms: Option<u64>) -> &'static str {
         match last_packet_age_ms {
             Some(age) if age <= 5_000 => "healthy",

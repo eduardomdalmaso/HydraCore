@@ -20,6 +20,8 @@ use tokio::net::TcpListener;
 
 #[path = "control_api_auth.rs"]
 mod auth;
+#[path = "control_api_ingest.rs"]
+mod ingest_runner;
 #[path = "control_api_routes.rs"]
 mod routes;
 #[path = "control_api_types.rs"]
@@ -40,6 +42,7 @@ const MAX_HTTP_HEADER_BYTES: usize = 8 * 1024;
 struct ManagedSession {
     media: Arc<MediaSession>,
     ingest_metrics: Arc<IngestMetrics>,
+    ingest_task: Option<tokio::task::JoinHandle<()>>,
     compressed_consumers: Vec<String>,
     decoded_keys: HashMap<String, FramePipelineKey>,
 }

@@ -224,6 +224,19 @@ func (c *UDSMediaEngineClient) GetSessionMetrics(ctx context.Context, sourceID s
 	return &metrics, nil
 }
 
+// ListSessions fetches live metrics for all active sessions managed by the Rust Data Plane.
+func (c *UDSMediaEngineClient) ListSessions(ctx context.Context) ([]*ports.SessionMetrics, error) {
+	var list []*ports.SessionMetrics
+	_, err := c.doJSON(ctx, http.MethodGet, "/internal/v1/sessions", nil, &list)
+	if err != nil {
+		return nil, err
+	}
+	if list == nil {
+		list = []*ports.SessionMetrics{}
+	}
+	return list, nil
+}
+
 // DefaultControlSockPath returns the local control API socket/endpoint file path.
 func DefaultControlSockPath() string {
 	if p := strings.TrimSpace(os.Getenv("HYDRA_CONTROL_SOCK")); p != "" {

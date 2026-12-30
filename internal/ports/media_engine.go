@@ -65,4 +65,5 @@ type MediaEngineClient interface {
 	RegisterConsumer(ctx context.Context, sourceID string, policy ConsumerPolicy) (*ConsumerHandle, error)
 	UnregisterConsumer(ctx context.Context, sourceID, consumerID string) error
 	GetSessionMetrics(ctx context.Context, sourceID string) (*SessionMetrics, error)
+	ListSessions(ctx context.Context) ([]*SessionMetrics, error)
 }

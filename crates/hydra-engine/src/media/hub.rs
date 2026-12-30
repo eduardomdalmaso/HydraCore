@@ -279,6 +279,13 @@ impl CompressedMediaHub {
         self.last_packet_ms_plus1.store(now_ms + 1, Ordering::Relaxed);
     }
 
+    pub fn record_transport_activity(&self, bytes: u64) {
+        self.published_packets.fetch_add(1, Ordering::Relaxed);
+        self.rx_bytes_total.fetch_add(bytes, Ordering::Relaxed);
+        let now_ms = self.started_at.elapsed().as_millis() as u64;
+        self.last_packet_ms_plus1.store(now_ms + 1, Ordering::Relaxed);
+    }
+
     pub fn metrics(&self) -> HubMetrics {
         let inner = self.inner.lock();
         let mut total_dropped = 0u64;

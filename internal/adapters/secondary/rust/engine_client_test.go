@@ -49,6 +49,9 @@ func TestControlClientHealthProbeSnapshotOnWindows(t *testing.T) {
 			}
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte(`{"online":true,"codec":"h264","resolution":"1280x720","fps":25,"latency_ms":12,"sdp":""}`))
+		case "/internal/v1/sessions":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`[{"source_id":"cam_01","codec":"h264","health":"healthy","rx_bytes_total":1024,"tx_bytes_total":2048,"ingest_fps":25.0,"ingest_bitrate_kbps":120.5,"egress_bitrate_kbps":241.0}]`))
 		case "/internal/v1/snapshot":
 			w.WriteHeader(http.StatusOK)
 			_ = json.NewEncoder(w).Encode(map[string]string{
@@ -80,6 +83,10 @@ func TestControlClientHealthProbeSnapshotOnWindows(t *testing.T) {
 	snap, err := client.CaptureSnapshot(context.Background(), "rtsp://user:pass@127.0.0.1:554/ch1", 3*time.Second)
 	if err != nil || string(snap) != string(jpegRaw) {
 		t.Fatalf("CaptureSnapshot unexpected result: len=%d err=%v", len(snap), err)
+	}
+	sessions, err := client.ListSessions(context.Background())
+	if err != nil || len(sessions) != 1 || sessions[0].SourceID != "cam_01" || sessions[0].Health != "healthy" || sessions[0].TXBytesTotal != 2048 {
+		t.Fatalf("ListSessions unexpected result: sessions=%+v err=%v", sessions, err)
 	}
 	for _, tok := range gotTokens {
 		if tok != "tok-wave1" {

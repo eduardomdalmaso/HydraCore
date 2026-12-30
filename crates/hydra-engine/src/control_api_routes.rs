@@ -58,6 +58,9 @@ pub(super) fn dispatch_request(
             .to_string(),
         );
     }
+    if method == "GET" && trimmed == "/internal/v1/sessions" {
+        return handle_list_sessions(state);
+    }
     if method == "POST" && trimmed == "/internal/v1/sessions" {
         return handle_start_session(state, body);
     }
@@ -96,7 +99,8 @@ fn handle_start_session(state: &ControlState, body: &[u8]) -> (u16, String) {
     if req.source_id.trim().is_empty() {
         return (400, r#"{"error":"source_id is required"}"#.into());
     }
-    // Ephemeral username/secret are dropped at end of scope and never logged or persisted.
+    // Ephemeral username/secret are only used in memory to start ingest, never logged or persisted.
+    let rtsp_url = super::ingest_runner::build_rtsp_url(&req);
     let _ephemeral_cred = (req.username, req.secret);
     let codec = if req.codec.eq_ignore_ascii_case("h265") || req.codec.eq_ignore_ascii_case("hevc") {
         CodecKind::H265
@@ -111,11 +115,20 @@ fn handle_start_session(state: &ControlState, body: &[u8]) -> (u16, String) {
     if map.contains_key(&req.source_id) {
         return (409, r#"{"error":"session already exists"}"#.into());
     }
+    let ingest_metrics = Arc::new(IngestMetrics::new());
+    let ingest_task = rtsp_url.map(|url| {
+        super::ingest_runner::spawn_session_ingest(
+            url,
+            Arc::clone(&media),
+            Arc::clone(&ingest_metrics),
+        )
+    });
     map.insert(
         req.source_id,
         ManagedSession {
             media,
-            ingest_metrics: Arc::new(IngestMetrics::new()),
+            ingest_metrics,
+            ingest_task,
             compressed_consumers: Vec::new(),
             decoded_keys: HashMap::new(),
         },
@@ -126,7 +139,10 @@ fn handle_start_session(state: &ControlState, body: &[u8]) -> (u16, String) {
 fn handle_delete_session(state: &ControlState, source_id: &str) -> (u16, String) {
     let removed = state.sessions.write().remove(source_id);
     match removed {
-        Some(s) => {
+        Some(mut s) => {
+            if let Some(handle) = s.ingest_task.take() {
+                handle.abort();
+            }
             for (cid, key) in s.decoded_keys {
                 if let Some(tok) = state.frame_mgr.unregister_consumer(&key, &cid) {
                     let _ = state.frame_mgr.try_expire_idle(&key, tok);
@@ -138,16 +154,11 @@ fn handle_delete_session(state: &ControlState, source_id: &str) -> (u16, String)
     }
 }
 
-fn handle_session_metrics(state: &ControlState, source_id: &str) -> (u16, String) {
-    let map = state.sessions.read();
-    let s = match map.get(source_id) {
-        Some(s) => s,
-        None => return (404, r#"{"error":"session not found"}"#.into()),
-    };
+fn build_session_metrics(s: &ManagedSession) -> SessionMetricsResponse {
     let snap = s.media.snapshot();
     let rx_bytes = snap.hub.rx_bytes_total;
     let tx_bytes = snap.hub.tx_bytes_total;
-    let out = SessionMetricsResponse {
+    SessionMetricsResponse {
         source_id: snap.source_id,
         codec: s.media.codec_name().to_string(),
         health: s.media.health_status(snap.hub.last_packet_age_ms).to_string(),
@@ -165,7 +176,22 @@ fn handle_session_metrics(state: &ControlState, source_id: &str) -> (u16, String
         compressed_consumers: s.compressed_consumers.len(),
         decoded_consumers: s.decoded_keys.len(),
         rtsp_ingest: Some(s.ingest_metrics.snapshot()),
+    }
+}
+
+fn handle_list_sessions(state: &ControlState) -> (u16, String) {
+    let map = state.sessions.read();
+    let list: Vec<SessionMetricsResponse> = map.values().map(build_session_metrics).collect();
+    (200, serde_json::to_string(&list).unwrap_or_else(|_| "[]".into()))
+}
+
+fn handle_session_metrics(state: &ControlState, source_id: &str) -> (u16, String) {
+    let map = state.sessions.read();
+    let s = match map.get(source_id) {
+        Some(s) => s,
+        None => return (404, r#"{"error":"session not found"}"#.into()),
     };
+    let out = build_session_metrics(s);
     (200, serde_json::to_string(&out).unwrap_or_default())
 }
 
