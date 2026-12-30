@@ -197,3 +197,14 @@ Se qualquer etapa falhar, o código deve ser corrigido imediatamente antes de pr
   - **Proibido** `try_send` com descarte silencioso na `stdout_thread`: o `rawvideo` não carrega headers/timestamps e um único drop desalinha o `TimestampTracker` (PTS/DTS) até troca de epoch.
   - Mantenha `stdin` em thread dedicada (`stdin_thread`), drene `stdout_rx` sob backpressure e faça `drop` dos dois lados dos canais antes de `join()` no `shutdown()` para evitar deadlock circular de pipes.
   - `SoftwareBudget` deve ler **`MemAvailable`** em `/proc/meminfo` (nunca `MemFree` nem `load average` isolado) com teto por `available_parallelism()`; `CuvidBudget` deve limitar sessões/VRAM via lease RAII (não decidir apenas por resolução).
+- **Portabilidade Windows (`x86_64`) & Ambiente Conda:**
+  - No Windows, `lease.rs` e `reader_v2.py` usam `LockFileEx`/`UnlockFileEx` (em vez de `flock`), `control_api.rs` usa TCP loopback (`127.0.0.1`), `ffmpeg_budget.rs` e `shm_windows.go` usam `GlobalMemoryStatusEx`, e o helper atômico é `_shm_atomic.dll`.
+  - No `conda-forge`, use o pacote **`gcc`** (nunca `m2w64-gcc`, obsoleto) para compilar `_shm_atomic.dll` via `scripts/setup_conda_win.ps1`.
+  - Em `internal/adapters/secondary/vault`, checks de permissão POSIX `0600` são protegidos por `runtime.GOOS != "windows"` (pois `fi.Mode().Perm()` retorna `0666` no Windows).
+- **RTSP Relay Ingest (`rtsp/relay_ingest.rs`) & Benchmarks MediaMTX:**
+  - Sempre aplicar `percent_decode` em `username`/`password` extraídos via `url::Url` antes do MD5 do Digest Auth, enviar `Authorization: Digest` em `DESCRIBE`, `SETUP` e `PLAY`, preservar `parsed.query()` na URI de `DESCRIBE`/`PLAY` (mantendo `base_uri` sem query string para o `SETUP`), e só publicar `sdp_out` após confirmar `RTSP/1.0 200` (encaminhando também bytes RTP residuais após `\r\n\r\n` na resposta do `PLAY`).
+  - Em leitores SHM v1 (`e2e_soak_win.py`), aguardar os 4 bytes mágicos `b"RDYH"` (`0x48594452` LE) antes de abrir `StreamConsumer` (nunca confiar apenas em `st_size >= 64`).
+  - Reutilizar `crates/hydra-engine/src/reconnect.rs` (`ReconnectPolicy` `0.5s→30s ±20%`, `global_reconnect_semaphore(4)` liberado antes do streaming RTP, `READ_TIMEOUT = 10s` e `LowBitrateWatchdog` `<1 KB/s` por `10s`) em ingestões RTSP/ONVIF e RTMP. Para testes determinísticos rápidos, injetar `RelayIngestConfig` (`tests/relay_reconnect_tests.rs`).
+  - No MediaMTX `v1.23.0`, incluir `paths: all_others: {}` para permitir publicação RTSP dinâmica (`400 Bad Request` sem isso).
+  - Nunca considerar uma corrida de benchmark RTSP válida no SQLite sem checar `alive_readers_end == consumers` (e, para MediaMTX, `api_readers_end >= consumers` e `delta_bytes_sent_mb > 0`).
+  - Centralizar variáveis Windows/Linux em `benchmarks/bench_config.py` e helpers em `benchmarks/bench_common.py`; para múltiplos fluxos reais usar `hydra-engine relay-multi --config benchmarks/streams.local.txt` (nunca passar credenciais em `argv`).
