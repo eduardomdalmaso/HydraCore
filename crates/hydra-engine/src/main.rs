@@ -9,16 +9,9 @@ use hydra_engine::pipeline::StreamPipeline;
 use hydra_engine::shm::{ShmReader, ShmWriter};
 
 fn print_usage() {
-    println!("HydraStream Zero-Copy Engine");
-    println!("Usage:");
-    println!("  hydra-engine server [--port 8085] [--rtmp-port 1935]");
-    println!("  hydra-engine ingest --id <stream_id> [--width 1920] [--height 1080] [--format 1] [--slots 16]");
-    println!("  hydra-engine probe --url <rtsp_url>");
-    println!("  hydra-engine snapshot --url <rtsp_url> [--out <output_path>]");
-    println!("  hydra-engine stream --url <rtsp_url>");
-    println!("  hydra-engine relay --source <rtsp_url> [--id <stream_id>] [--port 8554]");
-    println!("  hydra-engine relay-multi --config <streams.txt> [--port 8555]");
-    println!("  hydra-engine benchmark");
+    println!(
+        "HydraStream Zero-Copy Engine\nUsage:\n  hydra-engine server [--port 8085] [--rtmp-port 1935]\n  hydra-engine ingest --id <stream_id> [--width 1920] [--height 1080] [--format 1] [--slots 16]\n  hydra-engine probe --url <rtsp_url>\n  hydra-engine snapshot --url <rtsp_url> [--out <output_path>]\n  HYDRA_RTSP_URL=<rtsp_url> hydra-engine stream\n  hydra-engine relay --source <rtsp_url> [--id <stream_id>] [--port 8554]\n  hydra-engine relay-multi --config <streams.txt> [--port 8555]\n  hydra-engine benchmark"
+    );
 }
 
 fn run_benchmark() {
@@ -292,6 +285,13 @@ fn run_server(args: &[String]) {
             .with_auth_token(wsp_token);
         let rtmp_server = hydra_engine::rtmp::RtmpServer::new(rtmp_addr, Arc::clone(&registry))
             .with_publish_keys(rtmp_keys);
+        let control_sock = env::var("HYDRA_CONTROL_SOCK")
+            .ok().filter(|s| !s.trim().is_empty())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| env::temp_dir().join("hydracore").join("engine.sock"));
+        let control_server = hydra_engine::control_api::ControlApiServer::new(
+            control_sock.clone(), Arc::new(hydra_engine::control_api::ControlState::new()),
+        );
 
         if let Some(gpu) = hydra_engine::transcode::detect_nvidia_gpu() {
             println!("⚡ [Hydra Engine] NVIDIA Hardware Acceleration Active: {}", gpu);
@@ -299,10 +299,16 @@ fn run_server(args: &[String]) {
             println!("ℹ️ [Hydra Engine] NVIDIA GPU not detected. Passthrough mode active.");
         }
 
+        println!("🚀 [Hydra Engine] Starting Control API at {:?}", control_sock);
         println!("🚀 [Hydra Engine] Starting WSP server on ws://0.0.0.0:{}", port);
         println!("🚀 [Hydra Engine] Starting RTMP push server on rtmp://0.0.0.0:{}", rtmp_port);
 
         tokio::select! {
+            ctl_res = control_server.run() => {
+                if let Err(e) = ctl_res {
+                    eprintln!("❌ [Hydra Control API] Server error: {}", e);
+                }
+            }
             wsp_res = wsp_server.run() => {
                 if let Err(e) = wsp_res {
                     eprintln!("❌ [Hydra WSP Engine] Server error: {}", e);

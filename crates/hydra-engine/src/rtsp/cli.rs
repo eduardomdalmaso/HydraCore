@@ -89,7 +89,10 @@ pub fn run_stream(args: &[String]) {
         i += 1;
     }
     if url.is_empty() {
-        eprintln!("Usage: hydra-engine stream --url <rtsp_url>");
+        url = std::env::var("HYDRA_RTSP_URL").unwrap_or_default();
+    }
+    if url.is_empty() {
+        eprintln!("Usage: HYDRA_RTSP_URL=<rtsp_url> hydra-engine stream");
         std::process::exit(1);
     }
     let rt = tokio::runtime::Builder::new_current_thread()

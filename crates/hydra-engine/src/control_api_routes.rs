@@ -3,12 +3,31 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+#[path = "control_api_media.rs"]
+mod media_routes;
+
 use super::{
     ConsumerHandleResponse, ControlState, ManagedSession, RegisterConsumerRequest,
     SessionMetricsResponse, StartSessionRequest,
 };
 use crate::media::{CodecKind, MediaSession, PixelFormat};
 use crate::rtsp::ingest_metrics::IngestMetrics;
+
+pub(super) async fn dispatch_request_async(
+    state: &ControlState,
+    method: &str,
+    path: &str,
+    body: &[u8],
+) -> (u16, String) {
+    let trimmed = path.trim_end_matches('/');
+    if method == "POST" && trimmed == "/internal/v1/probe" {
+        return media_routes::handle_probe(body).await;
+    }
+    if method == "POST" && trimmed == "/internal/v1/snapshot" {
+        return media_routes::handle_snapshot(body).await;
+    }
+    dispatch_request(state, method, path, body)
+}
 
 impl ControlState {
     /// Returns the shared RTSP IngestMetrics collector for a session, allowing ingestors
@@ -28,6 +47,17 @@ pub(super) fn dispatch_request(
     body: &[u8],
 ) -> (u16, String) {
     let trimmed = path.trim_end_matches('/');
+    if method == "GET" && trimmed == "/internal/v1/health" {
+        return (
+            200,
+            serde_json::json!({
+                "status": "ok",
+                "engine": "hydra-engine",
+                "sessions": state.session_count(),
+            })
+            .to_string(),
+        );
+    }
     if method == "POST" && trimmed == "/internal/v1/sessions" {
         return handle_start_session(state, body);
     }
@@ -250,5 +280,37 @@ mod tests {
         assert_eq!(st2, 200);
         let v2: serde_json::Value = serde_json::from_str(&body2).unwrap();
         assert_eq!(v2["max_upstream_gap_ms"], 1200);
+    }
+
+    #[test]
+    fn health_endpoint_reports_ok_and_session_count() {
+        let state = ControlState::new();
+        let (st, body) = dispatch_request(&state, "GET", "/internal/v1/health", b"");
+        assert_eq!(st, 200);
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["status"], "ok");
+        assert_eq!(v["engine"], "hydra-engine");
+        assert_eq!(v["sessions"], 0);
+    }
+
+    #[tokio::test]
+    async fn probe_and_snapshot_validate_payloads() {
+        let state = ControlState::new();
+        let (st, _) = dispatch_request_async(&state, "POST", "/internal/v1/probe", b"{").await;
+        assert_eq!(st, 400);
+        let (st, _) =
+            dispatch_request_async(&state, "POST", "/internal/v1/probe", br#"{"url":"  "}"#).await;
+        assert_eq!(st, 400);
+        let (st, _) =
+            dispatch_request_async(&state, "POST", "/internal/v1/snapshot", br#"{"url":""}"#).await;
+        assert_eq!(st, 400);
+    }
+
+    #[test]
+    fn base64_encode_matches_rfc4648() {
+        assert_eq!(media_routes::base64_encode(b""), "");
+        assert_eq!(media_routes::base64_encode(b"f"), "Zg==");
+        assert_eq!(media_routes::base64_encode(b"fo"), "Zm8=");
+        assert_eq!(media_routes::base64_encode(b"foo"), "Zm9v");
     }
 }

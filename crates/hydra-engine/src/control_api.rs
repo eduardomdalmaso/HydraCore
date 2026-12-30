@@ -269,7 +269,7 @@ async fn handle_control_stream<S: AsyncRead + AsyncWrite + Unpin>(
         {
             (401, r#"{"error":"unauthorized"}"#.to_string())
         }
-        _ => routes::dispatch_request(&state, &method, &path, &body),
+        _ => routes::dispatch_request_async(&state, &method, &path, &body).await,
     };
     let reason = match status {
         200 => "OK",

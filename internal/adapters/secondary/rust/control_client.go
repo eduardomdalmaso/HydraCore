@@ -3,6 +3,7 @@ package rust
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -220,6 +222,80 @@ func (c *UDSMediaEngineClient) GetSessionMetrics(ctx context.Context, sourceID s
 		return nil, err
 	}
 	return &metrics, nil
+}
+
+// DefaultControlSockPath returns the local control API socket/endpoint file path.
+func DefaultControlSockPath() string {
+	if p := strings.TrimSpace(os.Getenv("HYDRA_CONTROL_SOCK")); p != "" {
+		return p
+	}
+	return filepath.Join(os.TempDir(), "hydracore", "engine.sock")
+}
+
+// DefaultControlClient returns a client pointing at DefaultControlSockPath().
+func DefaultControlClient() *UDSMediaEngineClient {
+	return NewUDSMediaEngineClient(DefaultControlSockPath())
+}
+
+// HealthCheck verifies that the Rust hydra-engine control API is reachable and healthy.
+func (c *UDSMediaEngineClient) HealthCheck(ctx context.Context) error {
+	var resp struct {
+		Status string `json:"status"`
+		Engine string `json:"engine"`
+	}
+	_, err := c.doJSON(ctx, http.MethodGet, "/internal/v1/health", nil, &resp)
+	if err != nil {
+		return err
+	}
+	if resp.Status != "ok" {
+		return fmt.Errorf("hydra-engine unhealthy: status=%q", resp.Status)
+	}
+	return nil
+}
+
+// ProbeRTSP executes a native RTSP probe via the Rust control API without placing credentials in argv.
+func (c *UDSMediaEngineClient) ProbeRTSP(ctx context.Context, rawURL string, timeout time.Duration) (*RustProbeResult, error) {
+	if timeout <= 0 {
+		timeout = 2500 * time.Millisecond
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, timeout+500*time.Millisecond)
+	defer cancel()
+	payload := map[string]any{
+		"url":        rawURL,
+		"timeout_ms": timeout.Milliseconds(),
+	}
+	var res RustProbeResult
+	_, err := c.doJSON(reqCtx, http.MethodPost, "/internal/v1/probe", payload, &res)
+	if err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+// CaptureSnapshot fetches a native JPEG snapshot via the Rust control API without placing credentials in argv.
+func (c *UDSMediaEngineClient) CaptureSnapshot(ctx context.Context, rawURL string, timeout time.Duration) ([]byte, error) {
+	secs := int(timeout.Seconds())
+	if secs < 1 {
+		secs = 4
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, time.Duration(secs+2)*time.Second)
+	defer cancel()
+	payload := map[string]any{
+		"url":          rawURL,
+		"timeout_secs": secs,
+	}
+	var out struct {
+		JPEGB64 string `json:"jpeg_b64"`
+	}
+	_, err := c.doJSON(reqCtx, http.MethodPost, "/internal/v1/snapshot", payload, &out)
+	if err != nil {
+		return nil, err
+	}
+	data, err := base64.StdEncoding.DecodeString(out.JPEGB64)
+	if err != nil {
+		return nil, fmt.Errorf("decode snapshot base64 failed: %w", err)
+	}
+	return data, nil
 }
 
 var _ ports.MediaEngineClient = (*UDSMediaEngineClient)(nil)

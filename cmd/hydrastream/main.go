@@ -55,7 +55,12 @@ func main() {
 	mux := http.NewServeMux()
 	apiHandler.RegisterRoutes(mux)
 
-	wspCmd := startEmbeddedWspEngine()
+	engineCtx, cancelEngine := context.WithCancel(context.Background())
+	defer cancelEngine()
+	stopRustEngine, err := startAndSuperviseRustEngine(engineCtx)
+	if err != nil {
+		log.Fatalf("❌ [HydraStream] Refusing to start without healthy hydra-engine: %v", err)
+	}
 
 	go func() {
 		time.Sleep(1 * time.Second)
@@ -136,12 +141,8 @@ func main() {
 		embeddedNATS.Close()
 	}
 	httpAdapter.StopAllH264Bridges()
-	if wspCmd != nil && wspCmd.Process != nil {
-		log.Println("🛑 [HydraStream] Terminating embedded Rust WSP Engine...")
-		_ = wspCmd.Process.Signal(syscall.SIGINT)
-		time.Sleep(500 * time.Millisecond)
-		_ = wspCmd.Process.Kill()
-	}
+	log.Println("🛑 [HydraStream] Terminating managed Rust hydra-engine...")
+	stopRustEngine()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
