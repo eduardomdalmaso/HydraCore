@@ -23,7 +23,8 @@ def handle_signal(sig, frame):
     running = False
 
 signal.signal(signal.SIGINT, handle_signal)
-signal.signal(signal.SIGTERM, handle_signal)
+if hasattr(signal, "SIGTERM"):
+    signal.signal(signal.SIGTERM, handle_signal)
 
 os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "rtsp_transport;tcp|fflags;nobuffer|flags;low_delay"
 
@@ -40,7 +41,7 @@ while running:
         time.sleep(1.0)
         continue
 
-    print(f"✅ [HydraStream SHM Ingestor] Connected to {rtsp_url}. Writing to /dev/shm/hydra_{stream_id}")
+    print(f"✅ [HydraStream SHM Ingestor] Connected to {rtsp_url}. Stream ID: {stream_id}")
 
     try:
         while running:

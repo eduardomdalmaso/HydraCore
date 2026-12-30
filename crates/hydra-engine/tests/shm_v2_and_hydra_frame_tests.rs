@@ -233,6 +233,7 @@ fn test_shm_v2_lease_never_reclaims_live_reader_and_reuses_slots() {
     assert!(writer.write_frame(3, 3, Timebase::RTP_90KHZ, 30, 1, 0, &vec![3u8; 96]).unwrap().is_some());
 }
 
+#[cfg(unix)]
 #[test]
 fn test_shm_v2_lease_reclaims_after_sigkill_and_dead_unpinned_attach() {
     use hydra_engine::shm_v2::lease::{LeaseTable, MAX_LEASE_READERS};

@@ -1,0 +1,9 @@
+name: hydracore
+channels:
+  - conda-forge
+dependencies:
+  - python=3.11
+  - numpy>=1.26
+  - opencv>=4.9
+  - psutil>=5.9
+  - pytest>=8.0

@@ -6,6 +6,7 @@ Directly maps POSIX shared memory ring buffer into NumPy ndarray.
 import mmap
 import os
 import struct
+import tempfile
 import time
 import warnings
 from typing import Optional, Tuple, Generator
@@ -29,11 +30,11 @@ class StreamConsumer:
         self.stream_id = stream_id
         self.shm_path = f"/dev/shm/hydra_{stream_id}"
         if not os.path.exists(self.shm_path):
-            tmp_path = os.path.join(os.environ.get("TMPDIR", "/tmp"), f"hydra_{stream_id}")
+            tmp_path = os.path.join(tempfile.gettempdir(), f"hydra_{stream_id}")
             if os.path.exists(tmp_path):
                 self.shm_path = tmp_path
             else:
-                raise FileNotFoundError(f"HydraStream SHM buffer not found for '{stream_id}' at {self.shm_path}")
+                raise FileNotFoundError(f"HydraStream SHM buffer not found for '{stream_id}' at {self.shm_path} or {tmp_path}")
 
         self._file = open(self.shm_path, "rb")
         self._mmap = mmap.mmap(self._file.fileno(), 0, access=mmap.ACCESS_READ)

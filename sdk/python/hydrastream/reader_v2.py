@@ -17,17 +17,65 @@ Fork safety:
 
 from __future__ import annotations
 
-import ctypes
-import fcntl
-import mmap
 import os
+import ctypes
+if os.name == "nt":
+    import msvcrt
+    from ctypes import wintypes
+
+    _kernel32 = ctypes.windll.kernel32
+    _LOCKFILE_FAIL_IMMEDIATELY = 0x00000001
+    _LOCKFILE_EXCLUSIVE_LOCK = 0x00000002
+
+    class _OVERLAPPED(ctypes.Structure):
+        _fields_ = [
+            ("Internal", ctypes.c_size_t),
+            ("InternalHigh", ctypes.c_size_t),
+            ("Offset", wintypes.DWORD),
+            ("OffsetHigh", wintypes.DWORD),
+            ("hEvent", wintypes.HANDLE),
+        ]
+
+    def _try_lock_exclusive(fd: int) -> bool:
+        handle = msvcrt.get_osfhandle(fd)
+        ov = _OVERLAPPED()
+        rc = _kernel32.LockFileEx(
+            wintypes.HANDLE(handle),
+            _LOCKFILE_EXCLUSIVE_LOCK | _LOCKFILE_FAIL_IMMEDIATELY,
+            0,
+            1,
+            0,
+            ctypes.byref(ov),
+        )
+        return bool(rc)
+
+    def _unlock_fd(fd: int) -> None:
+        handle = msvcrt.get_osfhandle(fd)
+        ov = _OVERLAPPED()
+        _kernel32.UnlockFileEx(wintypes.HANDLE(handle), 0, 1, 0, ctypes.byref(ov))
+else:
+    import fcntl
+
+    def _try_lock_exclusive(fd: int) -> bool:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            return False
+
+    def _unlock_fd(fd: int) -> None:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+
+import mmap
 import struct
+import tempfile
 import time
 import weakref
 from dataclasses import dataclass
 from typing import Generator, Optional, Tuple
 
-_ATOMIC_SO_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_shm_atomic.so")
+_LIB_NAME = "_shm_atomic.dll" if os.name == "nt" else "_shm_atomic.so"
+_ATOMIC_SO_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), _LIB_NAME)
 _MAX_PINS = 1024
 _HYDRA_OK = 0
 
@@ -59,10 +107,16 @@ _SLOT_FMT = "<QIIqqIIQIIQ"       # 64 bytes exact
 
 def _load_atomic_lib() -> ctypes.CDLL:
     if not os.path.exists(_ATOMIC_SO_PATH):
+        build_cmd = (
+            "gcc -O3 -Wall -Wextra -Werror -shared "
+            "sdk/python/hydrastream/_shm_atomic.c -o sdk/python/hydrastream/_shm_atomic.dll"
+            if os.name == "nt"
+            else "gcc -O3 -Wall -Wextra -Werror -shared -fPIC "
+            "sdk/python/hydrastream/_shm_atomic.c -o sdk/python/hydrastream/_shm_atomic.so"
+        )
         raise RuntimeError(
             f"Required atomic helper not found at {_ATOMIC_SO_PATH}. "
-            "Build it with: gcc -O3 -Wall -Wextra -Werror -shared -fPIC "
-            "sdk/python/hydrastream/_shm_atomic.c -o sdk/python/hydrastream/_shm_atomic.so"
+            f"Build it with: {build_cmd}"
         )
     lib = ctypes.CDLL(_ATOMIC_SO_PATH)
     lib.hydra_pin_slot.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
@@ -154,7 +208,7 @@ class ShmV2Reader:
             if os.path.exists(candidate):
                 self.shm_path = candidate
             else:
-                self.shm_path = os.path.join(os.environ.get("TMPDIR", "/tmp"), f"hydra_v2_{shm_key}")
+                self.shm_path = os.path.join(tempfile.gettempdir(), f"hydra_v2_{shm_key}")
 
         self._file = open(self.shm_path, "r+b")
         self._mmap = mmap.mmap(self._file.fileno(), 0, access=mmap.ACCESS_WRITE)
@@ -209,9 +263,7 @@ class ShmV2Reader:
             lock_path = f"{self.shm_path}.l{idx}"
             fd = os.open(lock_path, os.O_CREAT | os.O_RDWR)
             os.set_inheritable(fd, False)
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
+            if not _try_lock_exclusive(fd):
                 os.close(fd)
                 continue
 
@@ -406,7 +458,7 @@ class ShmV2Reader:
             self._lease_file = None
         if getattr(self, "_lease_lock_fd", None) is not None:
             try:
-                fcntl.flock(self._lease_lock_fd, fcntl.LOCK_UN)
+                _unlock_fd(self._lease_lock_fd)
                 os.close(self._lease_lock_fd)
             except OSError:
                 pass

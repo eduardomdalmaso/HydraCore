@@ -3,6 +3,7 @@
 //! (`available_parallelism`, never raw `load average` which includes D-state I/O waits).
 
 use std::env;
+#[cfg(not(windows))]
 use std::fs;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
@@ -84,9 +85,23 @@ pub fn parse_mem_available_mb(meminfo: &str) -> Option<u64> {
     None
 }
 
+#[cfg(not(windows))]
 pub fn query_mem_available_mb() -> Option<u64> {
     let text = fs::read_to_string("/proc/meminfo").ok()?;
     parse_mem_available_mb(&text)
+}
+
+#[cfg(windows)]
+pub fn query_mem_available_mb() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+
+    let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    let ok = unsafe { GlobalMemoryStatusEx(&mut status) };
+    if ok == 0 {
+        return None;
+    }
+    Some(status.ullAvailPhys / (1024 * 1024))
 }
 
 /// Checks `MemAvailable` and session count, returning a RAII lease or an explicit `BackendError`.

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -48,7 +49,7 @@ func TestAESGCMVaultRoundTripPersistenceAndNoPlaintext(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if fi.Mode().Perm()&0o077 != 0 {
+	if runtime.GOOS != "windows" && fi.Mode().Perm()&0o077 != 0 {
 		t.Fatalf("vault file permissions too open: %o", fi.Mode().Perm())
 	}
 	raw, _ := os.ReadFile(vaultFile)
@@ -146,11 +147,13 @@ func TestLoadKeyRingValidationAndPermissions(t *testing.T) {
 		t.Fatalf("expected ErrInvalidMasterKey when unset, got %v", err)
 	}
 
-	badFile := filepath.Join(t.TempDir(), "bad.key")
-	_ = os.WriteFile(badFile, []byte(base64.StdEncoding.EncodeToString(genKey(t))), 0o644)
-	t.Setenv("HYDRA_MASTER_KEY_FILE", badFile)
-	if _, err := LoadKeyRingFromEnv(); !errors.Is(err, domain.ErrInsecureKeyFilePermissions) {
-		t.Fatalf("expected ErrInsecureKeyFilePermissions for 0644 key file, got %v", err)
+	if runtime.GOOS != "windows" {
+		badFile := filepath.Join(t.TempDir(), "bad.key")
+		_ = os.WriteFile(badFile, []byte(base64.StdEncoding.EncodeToString(genKey(t))), 0o644)
+		t.Setenv("HYDRA_MASTER_KEY_FILE", badFile)
+		if _, err := LoadKeyRingFromEnv(); !errors.Is(err, domain.ErrInsecureKeyFilePermissions) {
+			t.Fatalf("expected ErrInsecureKeyFilePermissions for 0644 key file, got %v", err)
+		}
 	}
 
 	goodFile := filepath.Join(t.TempDir(), "good.key")

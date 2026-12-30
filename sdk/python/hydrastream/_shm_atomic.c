@@ -12,6 +12,12 @@
 #include <stdalign.h>
 #include <stdint.h>
 
+#ifdef _WIN32
+#define HYDRA_EXPORT __declspec(dllexport)
+#else
+#define HYDRA_EXPORT
+#endif
+
 _Static_assert(__atomic_always_lock_free(sizeof(uint32_t), 0),
                "uint32_t atomics must be lock-free");
 _Static_assert(__atomic_always_lock_free(sizeof(uint64_t), 0),
@@ -23,7 +29,7 @@ _Static_assert(__atomic_always_lock_free(sizeof(uint64_t), 0),
 #define HYDRA_ERR_UNDERFLOW -3
 #define HYDRA_ERR_ALIGN    -4
 
-int hydra_pin_slot(uint32_t *pin_ptr, uint32_t max_pins) {
+HYDRA_EXPORT int hydra_pin_slot(uint32_t *pin_ptr, uint32_t max_pins) {
     if (!pin_ptr || max_pins == 0) {
         return HYDRA_ERR_ARG;
     }
@@ -43,7 +49,7 @@ int hydra_pin_slot(uint32_t *pin_ptr, uint32_t max_pins) {
     }
 }
 
-int hydra_unpin_slot(uint32_t *pin_ptr) {
+HYDRA_EXPORT int hydra_unpin_slot(uint32_t *pin_ptr) {
     if (!pin_ptr) {
         return HYDRA_ERR_ARG;
     }
@@ -63,7 +69,7 @@ int hydra_unpin_slot(uint32_t *pin_ptr) {
     }
 }
 
-int hydra_load_u32_acq(const uint32_t *ptr, uint32_t *out) {
+HYDRA_EXPORT int hydra_load_u32_acq(const uint32_t *ptr, uint32_t *out) {
     if (!ptr || !out) {
         return HYDRA_ERR_ARG;
     }
@@ -74,7 +80,7 @@ int hydra_load_u32_acq(const uint32_t *ptr, uint32_t *out) {
     return HYDRA_OK;
 }
 
-int hydra_load_u64_acq(const uint64_t *ptr, uint64_t *out) {
+HYDRA_EXPORT int hydra_load_u64_acq(const uint64_t *ptr, uint64_t *out) {
     if (!ptr || !out) {
         return HYDRA_ERR_ARG;
     }
@@ -85,7 +91,7 @@ int hydra_load_u64_acq(const uint64_t *ptr, uint64_t *out) {
     return HYDRA_OK;
 }
 
-int hydra_load_u32_seq_cst(const uint32_t *ptr, uint32_t *out) {
+HYDRA_EXPORT int hydra_load_u32_seq_cst(const uint32_t *ptr, uint32_t *out) {
     if (!ptr || !out) {
         return HYDRA_ERR_ARG;
     }
@@ -96,7 +102,7 @@ int hydra_load_u32_seq_cst(const uint32_t *ptr, uint32_t *out) {
     return HYDRA_OK;
 }
 
-int hydra_store_u32_rel(uint32_t *ptr, uint32_t val) {
+HYDRA_EXPORT int hydra_store_u32_rel(uint32_t *ptr, uint32_t val) {
     if (!ptr) {
         return HYDRA_ERR_ARG;
     }
@@ -107,7 +113,7 @@ int hydra_store_u32_rel(uint32_t *ptr, uint32_t val) {
     return HYDRA_OK;
 }
 
-int hydra_store_u64_rel(uint64_t *ptr, uint64_t val) {
+HYDRA_EXPORT int hydra_store_u64_rel(uint64_t *ptr, uint64_t val) {
     if (!ptr) {
         return HYDRA_ERR_ARG;
     }
@@ -119,7 +125,7 @@ int hydra_store_u64_rel(uint64_t *ptr, uint64_t val) {
 }
 
 /* Dekker/Store-Buffering safe: SEQ_CST fetch_or pairs with SEQ_CST slot_state load. */
-int hydra_lease_pin_bit(uint64_t *mask_ptr, uint32_t slot_idx) {
+HYDRA_EXPORT int hydra_lease_pin_bit(uint64_t *mask_ptr, uint32_t slot_idx) {
     if (!mask_ptr || slot_idx >= 64) {
         return HYDRA_ERR_ARG;
     }
@@ -131,7 +137,7 @@ int hydra_lease_pin_bit(uint64_t *mask_ptr, uint32_t slot_idx) {
     return HYDRA_OK;
 }
 
-int hydra_lease_unpin_bit(uint64_t *mask_ptr, uint32_t slot_idx) {
+HYDRA_EXPORT int hydra_lease_unpin_bit(uint64_t *mask_ptr, uint32_t slot_idx) {
     if (!mask_ptr || slot_idx >= 64) {
         return HYDRA_ERR_ARG;
     }

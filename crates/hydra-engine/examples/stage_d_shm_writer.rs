@@ -111,8 +111,15 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     let running = Arc::new(AtomicBool::new(true));
     let r = Arc::clone(&running);
-    let _ = signal_hook::flag::register(signal_hook::consts::SIGTERM, Arc::clone(&r));
-    let _ = signal_hook::flag::register(signal_hook::consts::SIGINT, r);
+    #[cfg(unix)]
+    {
+        let _ = signal_hook::flag::register(signal_hook::consts::SIGTERM, Arc::clone(&r));
+        let _ = signal_hook::flag::register(signal_hook::consts::SIGINT, r);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = r;
+    }
 
     let frame_period = Duration::from_nanos(1_000_000_000 / fps);
     let start = Instant::now();

@@ -206,6 +206,7 @@ fn test_timestamp_tracker_handles_bframes_duplicates_and_epoch_reset() {
     assert_eq!(tracker.pop_next_presentation().unwrap().stream_epoch, 2);
 }
 
+#[cfg(unix)]
 #[test]
 fn test_ffmpeg_unexpected_kill_recovers_on_next_keyframe() {
     let bitstream = generate_h264_annexb_with_bframes(160, 120, 4);

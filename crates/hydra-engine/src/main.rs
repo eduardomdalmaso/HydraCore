@@ -17,6 +17,7 @@ fn print_usage() {
     println!("  hydra-engine snapshot --url <rtsp_url> [--out <output_path>]");
     println!("  hydra-engine stream --url <rtsp_url>");
     println!("  hydra-engine relay --source <rtsp_url> [--id <stream_id>] [--port 8554]");
+    println!("  hydra-engine relay-multi --config <streams.txt> [--port 8555]");
     println!("  hydra-engine benchmark");
 }
 
@@ -156,8 +157,15 @@ fn run_ingest(args: &[String]) {
     let r = running.clone();
 
     // Catch termination signals
-    let _ = signal_hook::flag::register(signal_hook::consts::SIGINT, r.clone());
-    let _ = signal_hook::flag::register(signal_hook::consts::SIGTERM, r);
+    #[cfg(unix)]
+    {
+        let _ = signal_hook::flag::register(signal_hook::consts::SIGINT, r.clone());
+        let _ = signal_hook::flag::register(signal_hook::consts::SIGTERM, r);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = r;
+    }
 
     let mut stdin = io::stdin().lock();
     let mut frame_buf = vec![0u8; frame_size];
@@ -323,6 +331,7 @@ fn main() {
         "snapshot" => hydra_engine::rtsp::cli::run_snapshot(&args[2..]),
         "stream" => hydra_engine::rtsp::cli::run_stream(&args[2..]),
         "relay" => hydra_engine::rtsp::cli::run_relay(&args[2..]),
+        "relay-multi" => hydra_engine::rtsp::cli::run_relay_multi(&args[2..]),
         "benchmark" => run_benchmark(),
         "--help" | "-h" | "help" => print_usage(),
         _ => {

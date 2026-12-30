@@ -6,6 +6,7 @@ Writes raw BGR/RGB frames into a POSIX lock-free shared memory ring buffer.
 import os
 import mmap
 import struct
+import tempfile
 import time
 from typing import Optional
 import numpy as np
@@ -39,7 +40,7 @@ class StreamWriter:
         self.slot_size = SLOT_HEADER_SIZE + self.frame_bytes_len
         self.total_size = SHM_HEADER_SIZE + (self.slot_count * self.slot_size)
 
-        shm_dir = "/dev/shm" if os.path.exists("/dev/shm") else os.environ.get("TMPDIR", "/tmp")
+        shm_dir = "/dev/shm" if os.path.exists("/dev/shm") else tempfile.gettempdir()
         self.shm_path = os.path.join(shm_dir, f"hydra_{stream_id}")
 
         self._file = open(self.shm_path, "wb+")

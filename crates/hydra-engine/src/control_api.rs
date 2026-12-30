@@ -5,18 +5,26 @@
 //!   never logged, echoed, or exposed by metrics endpoints.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+#[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
+#[cfg(windows)]
+use tokio::net::TcpListener;
+
+#[path = "control_api_routes.rs"]
+mod routes;
 
 use crate::codecs::mock_decoder::MockDecoder;
 use crate::frame::{FramePipelineKey, HydraFrameManager};
-use crate::media::{CodecKind, MediaSession, PixelFormat};
+use crate::media::MediaSession;
 
 pub const MAX_CONTROL_BODY_BYTES: usize = 64 * 1024;
 const MAX_HTTP_HEADER_BYTES: usize = 8 * 1024;
@@ -156,7 +164,7 @@ fn verify_peer_uid(stream: &UnixStream) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(unix, not(target_os = "linux")))]
 fn verify_peer_uid(_stream: &UnixStream) -> Result<(), String> {
     Ok(())
 }
@@ -188,15 +196,56 @@ impl ControlApiServer {
         let _ = std::fs::remove_file(&self.sock_path);
         Ok(())
     }
+
+    #[cfg(windows)]
+    pub async fn run(&self) -> Result<(), String> {
+        let port: u16 = std::env::var("HYDRA_CONTROL_PORT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let listener = TcpListener::bind(("127.0.0.1", port))
+            .await
+            .map_err(|e| format!("bind control tcp failed: {}", e))?;
+        let local_addr = listener
+            .local_addr()
+            .map_err(|e| format!("control local_addr failed: {}", e))?;
+        if let Some(parent) = self.sock_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
+        let _ = std::fs::write(&self.sock_path, local_addr.to_string());
+        loop {
+            match listener.accept().await {
+                Ok((mut stream, _)) => {
+                    let st = Arc::clone(&self.state);
+                    tokio::spawn(async move {
+                        let _ = handle_control_stream(&mut stream, st).await;
+                    });
+                }
+                Err(_) => break,
+            }
+        }
+        let _ = std::fs::remove_file(&self.sock_path);
+        Ok(())
+    }
 }
 
+#[cfg(unix)]
 async fn handle_uds_client(mut stream: UnixStream, state: Arc<ControlState>) -> Result<(), String> {
     verify_peer_uid(&stream)?;
-    let (method, path, body) = tokio::time::timeout(Duration::from_secs(5), read_http_request(&mut stream))
+    handle_control_stream(&mut stream, state).await
+}
+
+async fn handle_control_stream<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    state: Arc<ControlState>,
+) -> Result<(), String> {
+    let (method, path, body) = tokio::time::timeout(Duration::from_secs(5), read_http_request(stream))
         .await
         .map_err(|_| "request timeout".to_string())??;
 
-    let (status, resp_json) = dispatch_request(&state, &method, &path, &body);
+    let (status, resp_json) = routes::dispatch_request(&state, &method, &path, &body);
     let reason = match status {
         200 => "OK",
         201 => "Created",
@@ -218,7 +267,7 @@ async fn handle_uds_client(mut stream: UnixStream, state: Arc<ControlState>) -> 
     Ok(())
 }
 
-async fn read_http_request(stream: &mut UnixStream) -> Result<(String, String, Vec<u8>), String> {
+async fn read_http_request<S: AsyncRead + Unpin>(stream: &mut S) -> Result<(String, String, Vec<u8>), String> {
     let mut buf = Vec::with_capacity(1024);
     let mut tmp = [0u8; 1024];
     let header_end = loop {
@@ -264,146 +313,4 @@ async fn read_http_request(stream: &mut UnixStream) -> Result<(String, String, V
     }
     body.truncate(content_len);
     Ok((method, path, body))
-}
-
-fn dispatch_request(state: &ControlState, method: &str, path: &str, body: &[u8]) -> (u16, String) {
-    let trimmed = path.trim_end_matches('/');
-    if method == "POST" && trimmed == "/internal/v1/sessions" {
-        let req: StartSessionRequest = match serde_json::from_slice(body) {
-            Ok(r) => r,
-            Err(_) => return (400, r#"{"error":"invalid JSON"}"#.into()),
-        };
-        if req.source_id.trim().is_empty() {
-            return (400, r#"{"error":"source_id is required"}"#.into());
-        }
-        // Ephemeral username/secret are dropped at end of scope and never logged or persisted.
-        let _ephemeral_cred = (req.username, req.secret);
-        let codec = if req.codec.eq_ignore_ascii_case("h265") || req.codec.eq_ignore_ascii_case("hevc") {
-            CodecKind::H265
-        } else {
-            CodecKind::H264
-        };
-        let media = match MediaSession::new(req.source_id.clone(), codec) {
-            Ok(m) => m,
-            Err(e) => return (400, format!(r#"{{"error":"{}"}}"#, e)),
-        };
-        let mut map = state.sessions.write();
-        if map.contains_key(&req.source_id) {
-            return (409, r#"{"error":"session already exists"}"#.into());
-        }
-        map.insert(
-            req.source_id,
-            ManagedSession {
-                media,
-                compressed_consumers: Vec::new(),
-                decoded_keys: HashMap::new(),
-            },
-        );
-        return (201, r#"{"status":"started"}"#.into());
-    }
-
-    let rest = match trimmed.strip_prefix("/internal/v1/sessions/") {
-        Some(r) => r,
-        None => return (404, r#"{"error":"not found"}"#.into()),
-    };
-    let segs: Vec<&str> = rest.split('/').collect();
-    let source_id = segs[0];
-
-    if segs.len() == 1 && method == "DELETE" {
-        let removed = state.sessions.write().remove(source_id);
-        return match removed {
-            Some(s) => {
-                for (cid, key) in s.decoded_keys {
-                    if let Some(tok) = state.frame_mgr.unregister_consumer(&key, &cid) {
-                        let _ = state.frame_mgr.try_expire_idle(&key, tok);
-                    }
-                }
-                (204, String::new())
-            }
-            None => (404, r#"{"error":"session not found"}"#.into()),
-        };
-    }
-
-    if segs.len() == 2 && segs[1] == "metrics" && method == "GET" {
-        let map = state.sessions.read();
-        let s = match map.get(source_id) {
-            Some(s) => s,
-            None => return (404, r#"{"error":"session not found"}"#.into()),
-        };
-        let snap = s.media.snapshot();
-        let out = SessionMetricsResponse {
-            source_id: snap.source_id,
-            stream_epoch: snap.hub.stream_epoch,
-            reconnect_count: snap.hub.reconnect_count,
-            published_packets: snap.hub.published_packets,
-            dropped_packets_total: snap.hub.total_dropped_packets,
-            ingest_fps: 0.0,
-            decoder_active: !s.decoded_keys.is_empty(),
-            compressed_consumers: s.compressed_consumers.len(),
-            decoded_consumers: s.decoded_keys.len(),
-        };
-        return (200, serde_json::to_string(&out).unwrap_or_default());
-    }
-
-    if segs.len() == 2 && segs[1] == "consumers" && method == "POST" {
-        let req: RegisterConsumerRequest = match serde_json::from_slice(body) {
-            Ok(r) => r,
-            Err(_) => return (400, r#"{"error":"invalid JSON"}"#.into()),
-        };
-        let mut map = state.sessions.write();
-        let s = match map.get_mut(source_id) {
-            Some(s) => s,
-            None => return (404, r#"{"error":"session not found"}"#.into()),
-        };
-        if req.representation.eq_ignore_ascii_case("decoded") {
-            let fmt = match req.pixel_format.to_lowercase().as_str() {
-                "rgb24" => PixelFormat::Rgb24,
-                "bgr24" => PixelFormat::Bgr24,
-                _ => PixelFormat::Nv12,
-            };
-            let w = if req.width > 0 { req.width } else { 640 };
-            let h = if req.height > 0 { req.height } else { 360 };
-            match state.frame_mgr.register_consumer(source_id, s.media.snapshot().codec, fmt, w, h, vec![], &req.consumer_id) {
-                Ok(handle) => {
-                    s.decoded_keys.insert(req.consumer_id.clone(), handle.key);
-                    s.media.set_decoder_active(true);
-                    let resp = ConsumerHandleResponse {
-                        consumer_id: req.consumer_id,
-                        source_id: source_id.to_string(),
-                        representation: "decoded".into(),
-                        shm_key: Some(handle.shm_key),
-                    };
-                    return (201, serde_json::to_string(&resp).unwrap_or_default());
-                }
-                Err(e) => return (400, format!(r#"{{"error":"{}"}}"#, e)),
-            }
-        }
-        s.compressed_consumers.push(req.consumer_id.clone());
-        let resp = ConsumerHandleResponse {
-            consumer_id: req.consumer_id,
-            source_id: source_id.to_string(),
-            representation: "compressed".into(),
-            shm_key: None,
-        };
-        return (201, serde_json::to_string(&resp).unwrap_or_default());
-    }
-
-    if segs.len() == 3 && segs[1] == "consumers" && method == "DELETE" {
-        let cid = segs[2];
-        let mut map = state.sessions.write();
-        let s = match map.get_mut(source_id) {
-            Some(s) => s,
-            None => return (404, r#"{"error":"session not found"}"#.into()),
-        };
-        s.compressed_consumers.retain(|c| c != cid);
-        if let Some(key) = s.decoded_keys.remove(cid) {
-            let _ = state.frame_mgr.unregister_consumer(&key, cid);
-            if s.decoded_keys.is_empty() {
-                s.media.set_decoder_active(false);
-            }
-        }
-        return (204, String::new());
-    }
-
-    (404, r#"{"error":"not found"}"#.into())
 }

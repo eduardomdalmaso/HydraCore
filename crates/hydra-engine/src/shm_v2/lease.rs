@@ -11,7 +11,10 @@
 //!   `flock(LOCK_EX|LOCK_NB)` directly across `0..MAX_LEASE_READERS`.
 
 use std::fs::{File, OpenOptions};
+#[cfg(unix)]
 use std::os::unix::io::AsRawFd;
+#[cfg(windows)]
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
@@ -47,14 +50,48 @@ pub fn lease_lock_path(shm_path: &Path, idx: usize) -> PathBuf {
     PathBuf::from(format!("{}.l{}", shm_path.display(), idx))
 }
 
+#[cfg(unix)]
 fn try_flock_exclusive(file: &File) -> bool {
     let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
     rc == 0
 }
 
+#[cfg(unix)]
 fn unlock_flock(file: &File) {
     unsafe {
         let _ = libc::flock(file.as_raw_fd(), libc::LOCK_UN);
+    }
+}
+
+#[cfg(windows)]
+fn try_flock_exclusive(file: &File) -> bool {
+    use windows_sys::Win32::Storage::FileSystem::{
+        LockFileEx, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY,
+    };
+    use windows_sys::Win32::System::IO::OVERLAPPED;
+
+    let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        LockFileEx(
+            file.as_raw_handle() as _,
+            LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+            0,
+            1,
+            0,
+            &mut ov,
+        )
+    };
+    rc != 0
+}
+
+#[cfg(windows)]
+fn unlock_flock(file: &File) {
+    use windows_sys::Win32::Storage::FileSystem::UnlockFileEx;
+    use windows_sys::Win32::System::IO::OVERLAPPED;
+
+    let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+    unsafe {
+        let _ = UnlockFileEx(file.as_raw_handle() as _, 0, 1, 0, &mut ov);
     }
 }
 

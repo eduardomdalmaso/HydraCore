@@ -53,3 +53,35 @@ jobs:
           generate_release_notes: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  test-and-build-windows:
+    name: Test & Build Windows (Go + Rust + Python DLL)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.25.0'
+          cache: true
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run Go Tests
+        run: go test ./...
+
+      - name: Run Rust Tests
+        run: cargo test --workspace
+
+      - name: Build Windows Binaries
+        run: |
+          go build -ldflags="-s -w" -o bin/hydrastream.exe ./cmd/hydrastream
+          cargo build --release --bin hydra-engine
+          Copy-Item target/release/hydra-engine.exe bin/hydra-engine.exe -Force
+
+      - name: Build Python Atomic Helper (_shm_atomic.dll)
+        run: gcc -O3 -Wall -Wextra -Werror -shared sdk/python/hydrastream/_shm_atomic.c -o sdk/python/hydrastream/_shm_atomic.dll

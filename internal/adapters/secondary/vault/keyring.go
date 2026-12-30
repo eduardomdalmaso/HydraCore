@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"os"
+	"runtime"
 	"strings"
 
 	"hydrastream/internal/domain"
@@ -95,7 +96,7 @@ func readMasterKeyFile(path string) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w: cannot stat key file", domain.ErrInvalidMasterKey)
 	}
-	if fi.Mode().Perm()&0o077 != 0 {
+	if runtime.GOOS != "windows" && fi.Mode().Perm()&0o077 != 0 {
 		return nil, domain.ErrInsecureKeyFilePermissions
 	}
 	data, err := os.ReadFile(path)
