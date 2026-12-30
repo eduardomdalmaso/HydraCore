@@ -26,7 +26,11 @@ from typing import Dict, List, Optional
 
 DB_DEFAULT = Path("benchmarks/results.local.db")
 CAMERAS_DEFAULT = Path("benchmarks/cameras.local.txt")
-REAL_DECODE_BIN = "target/release/examples/stage_d_real_decode"
+REAL_DECODE_BIN = (
+    "target/release/examples/stage_d_real_decode.exe"
+    if os.name == "nt"
+    else "target/release/examples/stage_d_real_decode"
+)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS runs (
@@ -67,7 +71,7 @@ def open_db(db_path: Path) -> sqlite3.Connection:
     conn = sqlite3.connect(str(db_path))
     conn.execute("PRAGMA foreign_keys = ON;")
     conn.executescript(SCHEMA)
-    if db_path.exists():
+    if db_path.exists() and os.name != "nt":
         os.chmod(db_path, 0o600)
     return conn
 

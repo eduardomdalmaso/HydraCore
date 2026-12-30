@@ -13,3 +13,5 @@ authInternalUsers:
       - action: read
       - action: publish
       - action: playback
+paths:
+  all_others: {}
