@@ -14,6 +14,7 @@ pub mod codec;
 pub mod gateway;
 pub mod actor;
 pub mod coroutine;
+pub mod reconnect;
 pub mod resilience;
 pub mod decorator;
 pub mod isolated;

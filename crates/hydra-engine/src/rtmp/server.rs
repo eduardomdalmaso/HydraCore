@@ -4,11 +4,12 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::net::{TcpListener, TcpStream};
 
 use crate::gateway::AsyncStreamGateway;
+use crate::reconnect::{LowBitrateWatchdog, CONNECT_HANDSHAKE_TIMEOUT, READ_TIMEOUT};
 use crate::server::StreamRegistry;
 use crate::shm::ShmWriter;
 
@@ -113,15 +114,28 @@ pub async fn handle_rtmp_connection_with_keys(
     registry: Arc<StreamRegistry>,
     allowed_keys: Arc<Vec<String>>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    rtmp_handshake(&mut stream).await?;
+    tokio::time::timeout(CONNECT_HANDSHAKE_TIMEOUT, rtmp_handshake(&mut stream))
+        .await
+        .map_err(|_| "RTMP handshake timeout")??;
 
     let mut state = RtmpSessionState::new();
     let mut stream_id_resolved = String::new();
+    let mut watchdog = LowBitrateWatchdog::default_at(Instant::now());
 
     loop {
-        let msg = match read_rtmp_message(&mut stream, &mut state.chunk_states, state.in_chunk_size).await? {
-            Some(m) => m,
-            None => break,
+        let msg = match tokio::time::timeout(
+            READ_TIMEOUT,
+            read_rtmp_message(&mut stream, &mut state.chunk_states, state.in_chunk_size),
+        )
+        .await
+        {
+            Ok(Ok(Some(m))) => m,
+            Ok(Ok(None)) => break,
+            Ok(Err(e)) => return Err(e.into()),
+            Err(_) => {
+                eprintln!("⚠️ [Hydra RTMP] Read timeout (stale publisher) from {}", peer_addr);
+                break;
+            }
         };
 
         match msg.msg_type_id {
@@ -144,6 +158,10 @@ pub async fn handle_rtmp_connection_with_keys(
             MSG_VIDEO => {
                 if !state.authorized {
                     return Err("unauthorized RTMP video frame before publish".into());
+                }
+                if watchdog.record_bytes(msg.payload.len(), Instant::now()) {
+                    eprintln!("⚠️ [Hydra RTMP] Degraded bitrate (<1 KB/s for 10s) from {}", peer_addr);
+                    break;
                 }
                 handle_video_message(&mut state, &msg)?;
             }

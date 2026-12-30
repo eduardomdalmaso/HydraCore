@@ -182,3 +182,97 @@ pub fn run_relay(args: &[String]) {
         }
     });
 }
+
+/// Runs multiple RTSP relays inside a single `RtspServer` process sharing the global
+/// reconnect semaphore. Reads one URL per line from `--config` (never passed via argv).
+pub fn run_relay_multi(args: &[String]) {
+    let mut config_path = String::new();
+    let mut port: u16 = 8555;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--config" | "-c" => {
+                if i + 1 < args.len() {
+                    config_path = args[i + 1].clone();
+                    i += 1;
+                }
+            }
+            "--port" | "-p" => {
+                if i + 1 < args.len() {
+                    port = args[i + 1].parse().unwrap_or(8555);
+                    i += 1;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    if config_path.is_empty() {
+        eprintln!("Usage: hydra-engine relay-multi --config <streams.txt> [--port 8555]");
+        std::process::exit(1);
+    }
+
+    let content = match std::fs::read_to_string(&config_path) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("❌ Failed to read config file '{}': {}", config_path, e);
+            std::process::exit(1);
+        }
+    };
+
+    let urls: Vec<String> = content
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(ToString::to_string)
+        .collect();
+
+    if urls.is_empty() {
+        eprintln!("❌ No active streams found in '{}'", config_path);
+        std::process::exit(1);
+    }
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("Failed to build Tokio runtime for multi-stream RTSP Relay");
+
+    rt.block_on(async move {
+        let addr = format!("0.0.0.0:{}", port).parse().expect("Invalid RTSP port");
+        let manager = crate::rtsp::RtspRelayManager::new();
+        let server = crate::rtsp::RtspServer::new(addr, manager.clone());
+
+        println!("🚀 [HydraStream Multi-Relay] Starting {} streams on rtsp://0.0.0.0:{}/s1..s{}", urls.len(), port, urls.len());
+        for (idx, url) in urls.into_iter().enumerate() {
+            let sid = format!("s{}", idx + 1);
+            let mgr = manager.clone();
+            let (sdp_tx, sdp_rx) = tokio::sync::oneshot::channel();
+            let (pkt_tx, _) = tokio::sync::broadcast::channel(512);
+            let ingest_tx = pkt_tx.clone();
+            let sid_log = sid.clone();
+
+            tokio::spawn(async move {
+                if let Err(e) = crate::rtsp::run_relay_ingest(url, ingest_tx, sdp_tx).await {
+                    eprintln!("❌ [Multi-Relay {}] Ingest error: {}", sid_log, e);
+                }
+            });
+
+            tokio::spawn(async move {
+                if let Ok(sdp) = sdp_rx.await {
+                    let tx = mgr.register(sid.clone(), sdp);
+                    let mut fwd_rx = pkt_tx.subscribe();
+                    println!("✅ [Multi-Relay] Stream ready at rtsp://0.0.0.0:{}/{}", port, sid);
+                    while let Ok(pkt) = fwd_rx.recv().await {
+                        let _ = tx.send(pkt);
+                    }
+                }
+            });
+        }
+
+        if let Err(e) = server.run().await {
+            eprintln!("❌ [RTSP Server Error] {}", e);
+        }
+    });
+}
