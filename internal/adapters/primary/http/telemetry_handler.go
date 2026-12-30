@@ -1,12 +1,14 @@
 package http
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"strconv"
 	"time"
 
+	"hydrastream/internal/adapters/secondary/rust"
 	"hydrastream/internal/domain"
 	"hydrastream/internal/ports"
 )
@@ -86,12 +88,31 @@ func (th *TelemetryHandler) HandleHealthz(w http.ResponseWriter, r *http.Request
 	w.Write([]byte(`{"status":"OK","service":"hydrastream-dataplane"}`))
 }
 
-// HandleReadyz handles readiness probes.
+// HandleReadyz handles readiness probes, verifying the managed Rust hydra-engine is healthy.
 func (th *TelemetryHandler) HandleReadyz(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Access-Control-Allow-Origin", "*")
+
+	ctx, cancel := context.WithTimeout(r.Context(), 500*time.Millisecond)
+	defer cancel()
+
+	if err := rust.DefaultControlClient().HealthCheck(ctx); err != nil {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"status":       "NOT_READY",
+			"service":      "hydrastream-dataplane",
+			"media_engine": "down",
+			"error":        err.Error(),
+		})
+		return
+	}
+
 	w.WriteHeader(http.StatusOK)
-	w.Write([]byte(`{"status":"READY","service":"hydrastream-dataplane"}`))
+	_ = json.NewEncoder(w).Encode(map[string]string{
+		"status":       "READY",
+		"service":      "hydrastream-dataplane",
+		"media_engine": "ok",
+	})
 }
 
 // HandleUnifiedTelemetry handles GET /api/v1/telemetry returning combined system telemetry.
