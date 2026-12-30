@@ -1,12 +1,25 @@
 //! HTTP route dispatch handlers for the local Control Plane API.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use super::{
     ConsumerHandleResponse, ControlState, ManagedSession, RegisterConsumerRequest,
     SessionMetricsResponse, StartSessionRequest,
 };
 use crate::media::{CodecKind, MediaSession, PixelFormat};
+use crate::rtsp::ingest_metrics::IngestMetrics;
+
+impl ControlState {
+    /// Returns the shared RTSP IngestMetrics collector for a session, allowing ingestors
+    /// to update counters that are served live over HTTP.
+    pub fn ingest_metrics(&self, source_id: &str) -> Option<Arc<IngestMetrics>> {
+        self.sessions
+            .read()
+            .get(source_id)
+            .map(|s| Arc::clone(&s.ingest_metrics))
+    }
+}
 
 pub(super) fn dispatch_request(
     state: &ControlState,
@@ -31,6 +44,9 @@ pub(super) fn dispatch_request(
     }
     if segs.len() == 2 && segs[1] == "metrics" && method == "GET" {
         return handle_session_metrics(state, source_id);
+    }
+    if segs.len() == 2 && segs[1] == "ingest-metrics" && method == "GET" {
+        return handle_ingest_metrics(state, source_id);
     }
     if segs.len() == 2 && segs[1] == "consumers" && method == "POST" {
         return handle_register_consumer(state, source_id, body);
@@ -69,6 +85,7 @@ fn handle_start_session(state: &ControlState, body: &[u8]) -> (u16, String) {
         req.source_id,
         ManagedSession {
             media,
+            ingest_metrics: Arc::new(IngestMetrics::new()),
             compressed_consumers: Vec::new(),
             decoded_keys: HashMap::new(),
         },
@@ -104,12 +121,23 @@ fn handle_session_metrics(state: &ControlState, source_id: &str) -> (u16, String
         reconnect_count: snap.hub.reconnect_count,
         published_packets: snap.hub.published_packets,
         dropped_packets_total: snap.hub.total_dropped_packets,
-        ingest_fps: 0.0,
+        ingest_fps: s.media.ingest_fps(),
         decoder_active: !s.decoded_keys.is_empty(),
         compressed_consumers: s.compressed_consumers.len(),
         decoded_consumers: s.decoded_keys.len(),
+        rtsp_ingest: Some(s.ingest_metrics.snapshot()),
     };
     (200, serde_json::to_string(&out).unwrap_or_default())
+}
+
+fn handle_ingest_metrics(state: &ControlState, source_id: &str) -> (u16, String) {
+    let map = state.sessions.read();
+    let s = match map.get(source_id) {
+        Some(s) => s,
+        None => return (404, r#"{"error":"session not found"}"#.into()),
+    };
+    let snap = s.ingest_metrics.snapshot();
+    (200, serde_json::to_string(&snap).unwrap_or_default())
 }
 
 fn handle_register_consumer(state: &ControlState, source_id: &str, body: &[u8]) -> (u16, String) {
@@ -177,4 +205,50 @@ fn handle_delete_consumer(state: &ControlState, source_id: &str, cid: &str) -> (
         }
     }
     (204, String::new())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_metrics_and_ingest_metrics_expose_live_counters() {
+        let state = ControlState::new();
+        let (st, _) = dispatch_request(
+            &state,
+            "POST",
+            "/internal/v1/sessions",
+            br#"{"source_id":"cam_metrics","codec":"h264"}"#,
+        );
+        assert_eq!(st, 201);
+
+        let metrics = state.ingest_metrics("cam_metrics").expect("collector present");
+        metrics.record_seq_gap(3);
+        metrics.record_read_timeout();
+        metrics.record_upstream_gap_ms(1200, 500);
+
+        let (st, body) = dispatch_request(
+            &state,
+            "GET",
+            "/internal/v1/sessions/cam_metrics/metrics",
+            b"",
+        );
+        assert_eq!(st, 200);
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["source_id"], "cam_metrics");
+        assert_eq!(v["rtsp_ingest"]["rtp_seq_gaps"], 1);
+        assert_eq!(v["rtsp_ingest"]["rtp_packets_missing_estimate"], 3);
+        assert_eq!(v["rtsp_ingest"]["rtsp_read_timeouts"], 1);
+        assert_eq!(v["rtsp_ingest"]["upstream_stalls"], 1);
+
+        let (st2, body2) = dispatch_request(
+            &state,
+            "GET",
+            "/internal/v1/sessions/cam_metrics/ingest-metrics",
+            b"",
+        );
+        assert_eq!(st2, 200);
+        let v2: serde_json::Value = serde_json::from_str(&body2).unwrap();
+        assert_eq!(v2["max_upstream_gap_ms"], 1200);
+    }
 }

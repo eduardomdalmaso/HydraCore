@@ -175,15 +175,45 @@ func (h *Handler) handleIngestStats(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, `{"error":"method not allowed"}`, http.StatusMethodNotAllowed)
 		return
 	}
+
+	streamID := strings.TrimSpace(strings.TrimPrefix(r.URL.Path, "/api/v1/ingest/stats/"))
+	if streamID == r.URL.Path {
+		streamID = ""
+	}
+	if streamID == "" {
+		streamID = strings.TrimSpace(r.URL.Query().Get("stream_id"))
+	}
+	if streamID != "" {
+		if !isValidStreamID(streamID) {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "invalid stream_id"})
+			return
+		}
+		stat, err := h.useCase.GetIngestStats(r.Context(), streamID)
+		if err != nil {
+			if errors.Is(err, domain.ErrStreamNotFound) {
+				w.WriteHeader(http.StatusNotFound)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": "stream not found"})
+				return
+			}
+			w.WriteHeader(http.StatusInternalServerError)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(stat)
+		return
+	}
+
 	stats, err := h.useCase.ListActiveIngests(r.Context())
 	if err != nil {
-		http.Error(w, fmt.Sprintf(`{"error":"%s"}`, err.Error()), http.StatusInternalServerError)
+		w.WriteHeader(http.StatusInternalServerError)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
 		return
 	}
 	if stats == nil {
 		stats = []*domain.IngestStats{}
 	}
-	json.NewEncoder(w).Encode(map[string]interface{}{
+	_ = json.NewEncoder(w).Encode(map[string]interface{}{
 		"count":      len(stats),
 		"goroutines": runtime.NumGoroutine(),
 		"streams":    stats,

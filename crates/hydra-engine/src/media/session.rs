@@ -3,6 +3,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 
 use parking_lot::Mutex;
 
@@ -26,6 +27,8 @@ pub struct MediaSession {
     normalizer: Mutex<Box<dyn BitstreamNormalizer>>,
     hub: Arc<CompressedMediaHub>,
     seq_counter: AtomicU64,
+    published_video_units: AtomicU64,
+    started_at: Instant,
     decoder_active: AtomicBool,
 }
 
@@ -43,6 +46,8 @@ impl MediaSession {
             codec,
             normalizer: Mutex::new(normalizer),
             seq_counter: AtomicU64::new(0),
+            published_video_units: AtomicU64::new(0),
+            started_at: Instant::now(),
             decoder_active: AtomicBool::new(false),
         }))
     }
@@ -85,6 +90,7 @@ impl MediaSession {
         )?;
         if let Some(pkt) = pkt_opt {
             self.hub.publish(pkt);
+            self.published_video_units.fetch_add(1, Ordering::Relaxed);
             return Ok(true);
         }
         Ok(false)
@@ -141,6 +147,15 @@ impl MediaSession {
 
     pub fn set_decoder_active(&self, active: bool) {
         self.decoder_active.store(active, Ordering::Release);
+    }
+
+    pub fn ingest_fps(&self) -> f64 {
+        let count = self.published_video_units.load(Ordering::Relaxed);
+        let elapsed = self.started_at.elapsed().as_secs_f64();
+        if count == 0 || elapsed <= 0.0 {
+            return 0.0;
+        }
+        ((count as f64 / elapsed) * 100.0).round() / 100.0
     }
 
     pub fn snapshot(&self) -> SessionSnapshot {
