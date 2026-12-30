@@ -280,6 +280,8 @@ async fn handle_control_stream<S: AsyncRead + AsyncWrite + Unpin>(
         404 => "Not Found",
         409 => "Conflict",
         413 => "Payload Too Large",
+        502 => "Bad Gateway",
+        504 => "Gateway Timeout",
         _ => "Internal Server Error",
     };
     let resp = format!(

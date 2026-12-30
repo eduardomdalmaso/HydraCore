@@ -18,8 +18,8 @@ pub async fn run_stream_pipe(raw_url: &str) -> Result<(), Box<dyn std::error::Er
     let mut url = Url::parse(raw_url)?;
     let mut creds = None;
     if !url.username().is_empty() {
-        let username = url.username().to_string();
-        let password = url.password().unwrap_or("").to_string();
+        let username = super::relay_ingest::percent_decode(url.username());
+        let password = super::relay_ingest::percent_decode(url.password().unwrap_or(""));
         creds = Some(retina::client::Credentials { username, password });
         let _ = url.set_username("");
         let _ = url.set_password(None);

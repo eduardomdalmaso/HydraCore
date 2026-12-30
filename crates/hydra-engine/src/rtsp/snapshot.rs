@@ -8,8 +8,8 @@ pub async fn capture_snapshot_native(raw_url: &str, timeout_secs: u64) -> Result
 
     let mut creds = None;
     if !url.username().is_empty() {
-        let username = url.username().to_string();
-        let password = url.password().unwrap_or("").to_string();
+        let username = super::relay_ingest::percent_decode(url.username());
+        let password = super::relay_ingest::percent_decode(url.password().unwrap_or(""));
         creds = Some(retina::client::Credentials { username, password });
         let _ = url.set_username("");
         let _ = url.set_password(None);

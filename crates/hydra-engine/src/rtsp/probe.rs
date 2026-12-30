@@ -18,8 +18,8 @@ pub async fn probe_url(raw_url: &str) -> Result<RtspProbeResult, Box<dyn std::er
 
     let mut creds = None;
     if !url.username().is_empty() {
-        let username = url.username().to_string();
-        let password = url.password().unwrap_or("").to_string();
+        let username = super::relay_ingest::percent_decode(url.username());
+        let password = super::relay_ingest::percent_decode(url.password().unwrap_or(""));
         creds = Some(retina::client::Credentials { username, password });
         let _ = url.set_username("");
         let _ = url.set_password(None);

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -62,9 +63,13 @@ func TestStoragePoolParityAPIExportAndLivePairing(t *testing.T) {
 		return rec
 	}
 
-	// 1. Forbidden system path (/etc) must be rejected with HTTP 400!
-	if rec := doJSON(http.MethodPost, "/api/v1/storage/disks", map[string]string{"path": "/etc"}); rec.Code != http.StatusBadRequest {
-		t.Fatalf("expected 400 for /etc, got %d", rec.Code)
+	// 1. Forbidden system path must be rejected with HTTP 400 on the current OS!
+	forbiddenPath := "/etc"
+	if runtime.GOOS == "windows" {
+		forbiddenPath = `C:\Windows`
+	}
+	if rec := doJSON(http.MethodPost, "/api/v1/storage/disks", map[string]string{"path": forbiddenPath}); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for %s, got %d", forbiddenPath, rec.Code)
 	}
 
 	// 2. Add 3 compatible disks via POST /api/v1/storage/disks and activate XOR Parity via PUT /api/v1/storage/config!
