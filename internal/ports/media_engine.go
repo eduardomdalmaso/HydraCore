@@ -12,6 +12,7 @@ type StartSessionRequest struct {
 	SourceID    string            `json:"source_id"`
 	TenantID    string            `json:"tenant_id"`
 	Kind        domain.SourceKind `json:"kind"`
+	Codec       string            `json:"codec,omitempty"`
 	HostIP      string            `json:"host_ip"`
 	Port        int               `json:"port"`
 	Path        string            `json:"path"`

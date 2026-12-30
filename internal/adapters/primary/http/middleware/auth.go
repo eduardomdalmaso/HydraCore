@@ -7,7 +7,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"log"
 	"net/http"
 	"os"
@@ -140,7 +139,13 @@ func AuthMiddleware(next http.Handler) http.Handler {
 		if err != nil {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusUnauthorized)
-			w.Write(fmt.Appendf(nil, `{"error":"invalid token: %s","code":"INVALID_TOKEN"}`, err.Error()))
+			_ = json.NewEncoder(w).Encode(struct {
+				Error string `json:"error"`
+				Code  string `json:"code"`
+			}{
+				Error: "invalid token: " + err.Error(),
+				Code:  "INVALID_TOKEN",
+			})
 			return
 		}
 

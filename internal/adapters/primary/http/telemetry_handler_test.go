@@ -110,7 +110,7 @@ func TestHardwareTelemetryEndpoint(t *testing.T) {
 	if hw.Host.CPUCores <= 0 {
 		t.Errorf("expected positive CPU cores, got %d", hw.Host.CPUCores)
 	}
-	if hw.SHM.MountPoint != "/dev/shm" && hw.SHM.MountPoint != "Windows SharedMemory" {
+	if hw.SHM.MountPoint != "/dev/shm" && hw.SHM.MountPoint != "Windows SharedMemory" && hw.SHM.MountPoint != "Windows Memory-Mapped File (%TEMP%)" {
 		t.Errorf("expected /dev/shm or Windows SharedMemory mount point, got %s", hw.SHM.MountPoint)
 	}
 }

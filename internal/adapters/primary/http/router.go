@@ -38,23 +38,17 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 		w.Write([]byte(OpenAPI3Spec))
 	})
 	mux.HandleFunc("/samples/", func(w http.ResponseWriter, r *http.Request) {
-		cleanPath := filepath.Clean(strings.TrimPrefix(r.URL.Path, "/samples/"))
-		if strings.Contains(cleanPath, "..") {
+		relPath := strings.TrimPrefix(r.URL.Path, "/samples/")
+		target, ok := resolveSamplePath("samples", relPath)
+		if !ok {
 			http.Error(w, "Forbidden", http.StatusForbidden)
 			return
 		}
-		localDirs := []string{
-			"samples",
-			"/home/hades/Documents/HydraStream/samples",
-		}
-		for _, d := range localDirs {
-			target := filepath.Join(d, cleanPath)
-			if fi, err := os.Stat(target); err == nil && !fi.IsDir() {
-				w.Header().Set("Access-Control-Allow-Origin", "*")
-				w.Header().Set("Cache-Control", "public, max-age=86400")
-				http.ServeFile(w, r, target)
-				return
-			}
+		if fi, err := os.Stat(target); err == nil && !fi.IsDir() {
+			w.Header().Set("Access-Control-Allow-Origin", "*")
+			w.Header().Set("Cache-Control", "public, max-age=86400")
+			http.ServeFile(w, r, target)
+			return
 		}
 		http.NotFound(w, r)
 	})
@@ -66,6 +60,7 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	authEndpoint("/api/v1/streams/probe", h.HandleProbeStream, "admin", "operator", "superadmin", "system")
 	authEndpoint("/api/v1/streams/samples", h.HandleListSamples)
 	authEndpoint("/api/v1/ingest/stats", h.handleIngestStats)
+	authEndpoint("/api/v1/ingest/stats/", h.handleIngestStats)
 	authEndpoint("/api/v1/cluster/topology", h.handleClusterTopology)
 	authEndpoint("/api/v1/cluster/metrics", h.handleClusterMetrics)
 	authEndpoint("/api/v1/cluster/discover", storageH.HandleDiscoverServers)
@@ -115,6 +110,31 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/whep/", h.whepHandler.HandleRootWHEP)
 }
 
+
+// resolveSamplePath resolves relPath safely inside baseDir, blocking path traversal
+// across both Unix and Windows path separators.
+func resolveSamplePath(baseDir, relPath string) (string, bool) {
+	if relPath == "" || strings.ContainsRune(relPath, '\x00') {
+		return "", false
+	}
+	normalized := strings.ReplaceAll(relPath, "\\", "/")
+	if strings.HasPrefix(normalized, "/") || filepath.IsAbs(relPath) {
+		return "", false
+	}
+	absBase, err := filepath.Abs(baseDir)
+	if err != nil {
+		return "", false
+	}
+	absTarget, err := filepath.Abs(filepath.Join(absBase, filepath.FromSlash(normalized)))
+	if err != nil {
+		return "", false
+	}
+	rel, err := filepath.Rel(absBase, absTarget)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) || filepath.IsAbs(rel) {
+		return "", false
+	}
+	return absTarget, true
+}
 
 // WithCORS wraps an http.Handler with universal Cross-Origin Resource Sharing headers.
 func WithCORS(next http.Handler) http.Handler {

@@ -19,12 +19,15 @@ use tokio::net::{UnixListener, UnixStream};
 #[cfg(windows)]
 use tokio::net::TcpListener;
 
+#[path = "control_api_auth.rs"]
+mod auth;
 #[path = "control_api_routes.rs"]
 mod routes;
 
 use crate::codecs::mock_decoder::MockDecoder;
 use crate::frame::{FramePipelineKey, HydraFrameManager};
 use crate::media::MediaSession;
+use crate::rtsp::ingest_metrics::{IngestMetrics, IngestMetricsSnapshot};
 
 pub const MAX_CONTROL_BODY_BYTES: usize = 64 * 1024;
 const MAX_HTTP_HEADER_BYTES: usize = 8 * 1024;
@@ -84,10 +87,13 @@ pub struct SessionMetricsResponse {
     pub decoder_active: bool,
     pub compressed_consumers: usize,
     pub decoded_consumers: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rtsp_ingest: Option<IngestMetricsSnapshot>,
 }
 
 struct ManagedSession {
     media: Arc<MediaSession>,
+    ingest_metrics: Arc<IngestMetrics>,
     compressed_consumers: Vec<String>,
     decoded_keys: HashMap<String, FramePipelineKey>,
 }
@@ -209,18 +215,25 @@ impl ControlApiServer {
         let local_addr = listener
             .local_addr()
             .map_err(|e| format!("control local_addr failed: {}", e))?;
+        let token: Arc<str> = Arc::from(auth::resolve_control_token()?);
         if let Some(parent) = self.sock_path.parent() {
             if !parent.as_os_str().is_empty() {
                 let _ = std::fs::create_dir_all(parent);
             }
         }
-        let _ = std::fs::write(&self.sock_path, local_addr.to_string());
+        let meta = serde_json::json!({
+            "addr": local_addr.to_string(),
+            "token": token.as_ref(),
+        });
+        std::fs::write(&self.sock_path, meta.to_string())
+            .map_err(|e| format!("write control endpoint file failed: {}", e))?;
         loop {
             match listener.accept().await {
                 Ok((mut stream, _)) => {
                     let st = Arc::clone(&self.state);
+                    let tok = Arc::clone(&token);
                     tokio::spawn(async move {
-                        let _ = handle_control_stream(&mut stream, st).await;
+                        let _ = handle_control_stream(&mut stream, st, Some(tok)).await;
                     });
                 }
                 Err(_) => break,
@@ -234,23 +247,36 @@ impl ControlApiServer {
 #[cfg(unix)]
 async fn handle_uds_client(mut stream: UnixStream, state: Arc<ControlState>) -> Result<(), String> {
     verify_peer_uid(&stream)?;
-    handle_control_stream(&mut stream, state).await
+    handle_control_stream(&mut stream, state, None).await
 }
 
 async fn handle_control_stream<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     state: Arc<ControlState>,
+    expected_token: Option<Arc<str>>,
 ) -> Result<(), String> {
-    let (method, path, body) = tokio::time::timeout(Duration::from_secs(5), read_http_request(stream))
-        .await
-        .map_err(|_| "request timeout".to_string())??;
+    let (method, path, token, body) =
+        tokio::time::timeout(Duration::from_secs(5), read_http_request(stream))
+            .await
+            .map_err(|_| "request timeout".to_string())??;
 
-    let (status, resp_json) = routes::dispatch_request(&state, &method, &path, &body);
+    let (status, resp_json) = match expected_token {
+        Some(ref expected)
+            if !token
+                .as_deref()
+                .map(|got| auth::constant_time_eq(got, expected))
+                .unwrap_or(false) =>
+        {
+            (401, r#"{"error":"unauthorized"}"#.to_string())
+        }
+        _ => routes::dispatch_request(&state, &method, &path, &body),
+    };
     let reason = match status {
         200 => "OK",
         201 => "Created",
         204 => "No Content",
         400 => "Bad Request",
+        401 => "Unauthorized",
         404 => "Not Found",
         409 => "Conflict",
         413 => "Payload Too Large",
@@ -267,7 +293,9 @@ async fn handle_control_stream<S: AsyncRead + AsyncWrite + Unpin>(
     Ok(())
 }
 
-async fn read_http_request<S: AsyncRead + Unpin>(stream: &mut S) -> Result<(String, String, Vec<u8>), String> {
+async fn read_http_request<S: AsyncRead + Unpin>(
+    stream: &mut S,
+) -> Result<(String, String, Option<String>, Vec<u8>), String> {
     let mut buf = Vec::with_capacity(1024);
     let mut tmp = [0u8; 1024];
     let header_end = loop {
@@ -292,10 +320,14 @@ async fn read_http_request<S: AsyncRead + Unpin>(stream: &mut S) -> Result<(Stri
     let path = parts.next().ok_or("missing path")?.split('?').next().unwrap_or("/").to_string();
 
     let mut content_len: usize = 0;
+    let mut token: Option<String> = None;
     for l in lines {
         if let Some((k, v)) = l.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("content-length") {
+            let key = k.trim();
+            if key.eq_ignore_ascii_case("content-length") {
                 content_len = v.trim().parse().map_err(|_| "invalid content-length")?;
+            } else if key.eq_ignore_ascii_case("x-hydra-control-token") {
+                token = Some(v.trim().to_string());
             }
         }
     }
@@ -312,5 +344,5 @@ async fn read_http_request<S: AsyncRead + Unpin>(stream: &mut S) -> Result<(Stri
         body.extend_from_slice(&tmp[..n]);
     }
     body.truncate(content_len);
-    Ok((method, path, body))
+    Ok((method, path, token, body))
 }

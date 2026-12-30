@@ -10,6 +10,10 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
+	"runtime"
+	"strings"
+	"sync"
 	"time"
 
 	"hydrastream/internal/domain"
@@ -18,29 +22,91 @@ import (
 
 const defaultControlTimeout = 5 * time.Second
 
-// UDSMediaEngineClient implements ports.MediaEngineClient over a local Unix Domain Socket (0600).
+// UDSMediaEngineClient implements ports.MediaEngineClient over a local Unix Domain Socket (0600)
+// on Unix, or a loopback TCP endpoint with ephemeral token file on Windows.
 // Ephemeral credentials travel ONLY in the JSON request body and are never placed in CLI args or logs.
 type UDSMediaEngineClient struct {
-	sockPath string
-	client   *http.Client
+	sockPath     string
+	mu           sync.RWMutex
+	controlAddr  string
+	controlToken string
+	client       *http.Client
 }
 
-// NewUDSMediaEngineClient creates a MediaEngineClient communicating over the given Unix socket path.
+type windowsControlEndpoint struct {
+	Addr  string `json:"addr"`
+	Token string `json:"token"`
+}
+
+func readWindowsEndpoint(sockPath string) (string, string, error) {
+	raw, err := os.ReadFile(sockPath)
+	if err != nil {
+		return "", "", fmt.Errorf("read control endpoint file %s: %w", sockPath, err)
+	}
+	var ep windowsControlEndpoint
+	if err := json.Unmarshal(raw, &ep); err != nil {
+		return "", "", fmt.Errorf("invalid control endpoint JSON: %w", err)
+	}
+	host, _, err := net.SplitHostPort(strings.TrimSpace(ep.Addr))
+	if err != nil {
+		return "", "", fmt.Errorf("invalid control endpoint addr %q: %w", ep.Addr, err)
+	}
+	if !strings.EqualFold(host, "localhost") {
+		ip := net.ParseIP(host)
+		if ip == nil || !ip.IsLoopback() {
+			return "", "", fmt.Errorf("refusing non-loopback control endpoint host %q", host)
+		}
+	}
+	token := strings.TrimSpace(ep.Token)
+	if token == "" {
+		return "", "", errors.New("control endpoint token is empty")
+	}
+	return strings.TrimSpace(ep.Addr), token, nil
+}
+
+func (c *UDSMediaEngineClient) loadWindowsEndpoint() (string, string, error) {
+	c.mu.RLock()
+	addr, tok := c.controlAddr, c.controlToken
+	c.mu.RUnlock()
+	if addr != "" && tok != "" {
+		return addr, tok, nil
+	}
+	addr, tok, err := readWindowsEndpoint(c.sockPath)
+	if err != nil {
+		return "", "", err
+	}
+	c.mu.Lock()
+	c.controlAddr = addr
+	c.controlToken = tok
+	c.mu.Unlock()
+	return addr, tok, nil
+}
+
+// NewUDSMediaEngineClient creates a MediaEngineClient communicating over the given Unix socket path
+// (or loopback TCP endpoint file on Windows).
 func NewUDSMediaEngineClient(sockPath string) *UDSMediaEngineClient {
 	dialer := &net.Dialer{Timeout: defaultControlTimeout}
-	transport := &http.Transport{
-		Proxy: nil,
-		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			return dialer.DialContext(ctx, "unix", sockPath)
+	c := &UDSMediaEngineClient{sockPath: sockPath}
+	dialFn := func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return dialer.DialContext(ctx, "unix", sockPath)
+	}
+	if runtime.GOOS == "windows" {
+		dialFn = func(ctx context.Context, _, _ string) (net.Conn, error) {
+			addr, _, err := c.loadWindowsEndpoint()
+			if err != nil {
+				return nil, err
+			}
+			return dialer.DialContext(ctx, "tcp", addr)
+		}
+	}
+	c.client = &http.Client{
+		Timeout: defaultControlTimeout,
+		Transport: &http.Transport{
+			Proxy:       nil,
+			DialContext: dialFn,
 		},
 	}
-	return &UDSMediaEngineClient{
-		sockPath: sockPath,
-		client: &http.Client{
-			Timeout:   defaultControlTimeout,
-			Transport: transport,
-		},
-	}
+	return c
 }
 
 func (c *UDSMediaEngineClient) doJSON(ctx context.Context, method, path string, body any, out any) (int, error) {
@@ -58,6 +124,11 @@ func (c *UDSMediaEngineClient) doJSON(ctx context.Context, method, path string, 
 	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
+	}
+	if runtime.GOOS == "windows" {
+		if _, tok, err := c.loadWindowsEndpoint(); err == nil {
+			req.Header.Set("X-Hydra-Control-Token", tok)
+		}
 	}
 	resp, err := c.client.Do(req)
 	if err != nil {
@@ -90,6 +161,9 @@ func (c *UDSMediaEngineClient) StartSession(ctx context.Context, req ports.Start
 		"host_ip":   req.HostIP,
 		"port":      req.Port,
 		"path":      req.Path,
+	}
+	if req.Codec != "" {
+		payload["codec"] = req.Codec
 	}
 	if req.Username != "" {
 		payload["username"] = req.Username
